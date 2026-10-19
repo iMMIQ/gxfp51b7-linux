@@ -2,6 +2,7 @@
 // Userspace SGXS loading through Intel's unmodified legacy driver.
 // Intended for the isolated Ubuntu guest, not the host kernel.
 #define _GNU_SOURCE
+#include "frame_integrity.h"
 #include "sgx_user.h"
 #include <cpuid.h>
 #include <errno.h>
@@ -131,6 +132,7 @@ static int load(const char *image, const char *signature,
 extern uint64_t enter_enclave(uint64_t tcs, int64_t call, void *ms);
 static uint8_t sealed_input[4096];
 static uint16_t sealed_len;
+static uint32_t integrity_flags;
 uint64_t handle_ocall(uint64_t index, void *ms) {
   if (index <= 1) {
     uint8_t *p = ms;
@@ -159,8 +161,10 @@ uint64_t handle_ocall(uint64_t index, void *ms) {
   }
   if (index == 14) {
     const char *msg = (void *)u64((char *)ms + 32);
-    if (msg)
+    if (msg) {
+      integrity_flags |= frame_log_flags(msg);
       fprintf(stderr, "Goodix log: %.240s\n", msg);
+    }
     return 0;
   }
   if (index == 2 || index == 3) {
@@ -218,10 +222,15 @@ int main(int argc, char **argv) {
   mlock(sealed_input, sizeof(sealed_input));
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
-  if (argc != 6) {
+  int session = argc == 7 && strcmp(argv[6], "--session") == 0;
+  if (argc != 6 && !session) {
     fprintf(stderr, "Usage: legacy_load LE.sgxs production.sigstruct whitelist "
                     "target.sigstruct\n");
     return 2;
+  }
+  if (session) {
+    uint32_t greeting[3] = {0x43505247, 7, 2};
+    fwrite(greeting, 1, sizeof(greeting), stdout);
   }
   uint8_t token[304] = {0};
   struct enclave e = {0};
@@ -305,28 +314,43 @@ int main(int argc, char **argv) {
   int64_t ack;
   if (fread(&ack, 1, 8, stdin) != 8 || ack)
     return 1;
-  uint32_t handshake = 0;
-  status = enter_enclave(e.tcs, 0x29, &handshake);
-  fprintf(stderr, "TLS handshake ecall status=0x%lx retval=%d\n", status,
-          (int)handshake);
-  if (!status && (int32_t)handshake >= 0) {
-    uint8_t image[10560] = {0};
-    struct {
-      void *image;
-      uint16_t length;
-    } get = {image, sizeof(image)};
-    uint64_t st = enter_enclave(e.tcs, 0x15, &get);
-    fprintf(stderr, "Source image export status=0x%lx\n", st);
-    if (!st) {
-      uint32_t h[3] = {0x43505247, 5, sizeof(image)};
-      fwrite(h, 1, 12, stdout);
-      fwrite(image, 1, sizeof(image), stdout);
-      fflush(stdout);
+  do {
+    integrity_flags = 0;
+    uint32_t handshake = 0;
+    status = enter_enclave(e.tcs, 0x29, &handshake);
+    fprintf(stderr, "TLS handshake ecall status=0x%lx retval=%d\n", status,
+            (int)handshake);
+    if (session) {
+      uint32_t integrity[3] = {0x43505247, 8, integrity_flags};
+      fwrite(integrity, 1, sizeof(integrity), stdout);
     }
-  }
-  uint32_t done[3] = {0x43505247, 3, handshake};
-  fwrite(done, 1, 12, stdout);
-  fflush(stdout);
+    if (!status && (int32_t)handshake >= 0 &&
+        (!session || integrity_flags == 1)) {
+      uint8_t image[10560] = {0};
+      struct {
+        void *image;
+        uint16_t length;
+      } get = {image, sizeof(image)};
+      uint64_t st = enter_enclave(e.tcs, 0x15, &get);
+      fprintf(stderr, "Source image export status=0x%lx\n", st);
+      if (!st) {
+        uint32_t h[3] = {0x43505247, 5, sizeof(image)};
+        fwrite(h, 1, 12, stdout);
+        fwrite(image, 1, sizeof(image), stdout);
+        fflush(stdout);
+      }
+    }
+    uint32_t done[3] = {0x43505247, 3, handshake};
+    fwrite(done, 1, 12, stdout);
+    fflush(stdout);
+    if (status || (int32_t)handshake < 0)
+      break;
+    if (session) {
+      uint32_t next = 0;
+      if (fread(&next, sizeof(next), 1, stdin) != 1 || next != 1)
+        break;
+    }
+  } while (session);
   munmap(e.base, e.size);
   close(e.fd);
   free(e.sig);

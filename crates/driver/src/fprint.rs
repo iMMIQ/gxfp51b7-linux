@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Root-only worker for libfprint. Events and a bounded private print travel
 //! through inherited pipes; device images stay in memory.
+use super::{
+    capture::CaptureSession,
+    timing::{Backoff, Deadline},
+};
 use anyhow::{Result, ensure};
 use gxfp_backends::chicago::{Chicago, Evidence, Print};
 use gxfp_core::image;
 use std::{
     io::{self, Read, Write},
-    time::{Duration, Instant},
+    time::Duration,
 };
 const MAX_PRINT: usize = 2 * 1024 * 1024;
 fn event(message: &str) -> Result<()> {
@@ -28,36 +32,47 @@ fn read_print_from(mut input: impl Read) -> Result<Print> {
     ensure!(print.version == 1, "Unsupported print version");
     Ok(print)
 }
-fn capture() -> Result<Vec<u16>> {
-    image::decode(&super::capture::capture(&super::private_directory())?)
+fn capture(session: &mut CaptureSession, deadline: Deadline) -> Result<Vec<u16>> {
+    image::decode(&session.capture(deadline)?)
 }
 fn presence(raw: &[u16], background: &[u16]) -> Result<bool> {
     let (drop, contrast) = image::quality(raw, background)?;
     Ok(drop >= 900. && contrast >= 40.)
 }
-fn wait_lift(background: &[u16]) -> Result<()> {
+fn idle_backoff() -> Backoff {
+    // Full-frame presence detection is the compatibility path until this EC's
+    // FDT protocol is validated. Bound its duty cycle; a finger must be held.
+    Backoff::new(Duration::from_millis(250), Duration::from_secs(1))
+}
+fn wait_lift(session: &mut CaptureSession, background: &[u16], deadline: Deadline) -> Result<()> {
     event("lift")?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        let raw = capture()?;
+    let deadline = deadline.capped(Duration::from_secs(20));
+    let mut backoff = idle_backoff();
+    loop {
+        let raw = capture(session, deadline)?;
         let (drop, contrast) = image::quality(&raw, background)?;
         if drop < 300. && contrast < 20. {
             return Ok(());
         }
+        deadline.sleep(backoff.delay(false))?;
     }
-    anyhow::bail!("Lift deadline reached")
 }
-fn obtain(background: &[u16], deadline: Instant) -> Result<Vec<u16>> {
+fn obtain(
+    session: &mut CaptureSession,
+    background: &[u16],
+    deadline: Deadline,
+) -> Result<Vec<u16>> {
     event("waiting")?;
-    while Instant::now() < deadline {
+    let mut backoff = idle_backoff();
+    loop {
         // NEEDED remains set throughout acquisition; clients may prompt to hold.
-        let raw = capture()?;
+        let raw = capture(session, deadline)?;
         if presence(&raw, background)? {
             event("captured")?;
             return Ok(raw);
         }
+        deadline.sleep(backoff.delay(false))?;
     }
-    anyhow::bail!("Contact deadline reached")
 }
 fn retry(e: &Evidence) -> Result<()> {
     event(&format!("retry {}", e.position_reject))
@@ -67,23 +82,29 @@ pub(crate) fn run(user: &str, enroll: bool) -> Result<()> {
     let config = super::security::config()?;
     super::security::verify_account(user, &config)?;
     if enroll {
+        let overall = Deadline::after(Duration::from_secs(600));
+        let mut session = CaptureSession::open(&super::private_directory(), overall)?;
         // The commissioned background gives a conservative finger-off gate.
         let previous = super::background()?;
         let background = previous.as_slice();
-        wait_lift(background)?;
-        let refreshed = capture()?;
+        wait_lift(&mut session, background, overall)?;
+        let refreshed = capture(&mut session, overall)?;
         let (drop, contrast) = image::quality(&refreshed, background)?;
         ensure!(
             drop < 300. && contrast < 20.,
             "Keep the sensor clear for background calibration"
         );
         let mut chicago = Chicago::new(&refreshed)?;
-        let overall = Instant::now() + Duration::from_secs(600);
         let mut completed = 0;
         for _ in 0..50 {
-            ensure!(Instant::now() < overall, "Enrollment deadline reached");
-            let raw = obtain(&refreshed, Instant::now() + Duration::from_secs(30))?;
+            overall.remaining()?;
+            let raw = obtain(
+                &mut session,
+                &refreshed,
+                overall.capped(Duration::from_secs(30)),
+            )?;
             let evidence = chicago.enroll(&raw)?;
+            overall.remaining()?;
             if evidence.reject != 0 {
                 event("retry 0")?;
             } else if evidence.accepted == 0 {
@@ -100,19 +121,21 @@ pub(crate) fn run(user: &str, enroll: bool) -> Result<()> {
                 io::stdout().flush()?;
                 return Ok(());
             }
-            wait_lift(&refreshed)?;
+            wait_lift(&mut session, &refreshed, overall)?;
         }
         anyhow::bail!("Enrollment attempt limit reached")
     } else {
         let print = read_print_from(io::stdin())?;
+        let deadline = Deadline::after(Duration::from_secs(12));
         let mut chicago = Chicago::from_print(&print)?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < deadline {
-            let raw = obtain(&print.background, deadline)?;
+        let mut session = CaptureSession::open(&super::private_directory(), deadline)?;
+        loop {
+            let raw = obtain(&mut session, &print.background, deadline)?;
             let evidence = chicago.verify(&raw)?;
+            deadline.remaining()?;
             if evidence.reject != 0 {
                 event("retry 0")?;
-                wait_lift(&print.background)?;
+                wait_lift(&mut session, &print.background, deadline)?;
                 continue;
             }
             // One quality-accepted capture makes one decision. Scores do not
@@ -124,7 +147,6 @@ pub(crate) fn run(user: &str, enroll: bool) -> Result<()> {
             })?;
             return Ok(());
         }
-        anyhow::bail!("Verification deadline reached")
     }
 }
 #[cfg(test)]

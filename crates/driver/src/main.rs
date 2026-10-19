@@ -6,6 +6,7 @@ mod install;
 mod mailbox;
 mod runtime;
 mod security;
+mod timing;
 mod validation;
 
 use anyhow::Result;
@@ -53,7 +54,10 @@ enum Commands {
     /// Wait for the pinned guest and enclave loader to become ready.
     RuntimeReady,
     /// Check encrypted capture and decoding, returning aggregate metadata.
-    CaptureCheck,
+    CaptureCheck {
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+        frames: u8,
+    },
     /// Root-only libfprint worker; print bytes travel through private pipes.
     FprintWorker {
         user: String,
@@ -103,15 +107,20 @@ fn run(command: Commands) -> Result<()> {
         Commands::VmStart => runtime::start()?,
         Commands::RuntimeReady => runtime::ready()?,
         Commands::FprintWorker { user, enroll } => fprint::run(&user, enroll)?,
-        Commands::CaptureCheck => {
-            let start = Instant::now();
-            let source = capture::capture(&private_directory())?;
-            let pixels = image::decode(&source)?;
-            println!(
-                "{}",
-                serde_json::json!({"source_bytes":source.len(),"pixels":pixels.len(),
-                "elapsed_seconds":start.elapsed().as_secs_f64(),"integrity":"verified"})
-            );
+        Commands::CaptureCheck { frames } => {
+            let deadline = timing::Deadline::after(std::time::Duration::from_secs(12));
+            let mut session = capture::CaptureSession::open(&private_directory(), deadline)?;
+            for frame in 1..=frames {
+                let start = Instant::now();
+                let source = session.capture(deadline)?;
+                let pixels = image::decode(&source)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"source_bytes":source.len(),"pixels":pixels.len(),
+                "elapsed_seconds":start.elapsed().as_secs_f64(),"integrity":"verified",
+                "frame":frame,"transport":session.stats()})
+                );
+            }
         }
     }
     Ok(())

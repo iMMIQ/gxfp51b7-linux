@@ -53,7 +53,7 @@ sudo install -o root -g root -m 0755 legacy_load /home/ubuntu/legacy_load
 sudo bash bootstrap.sh
 ```
 
-`bootstrap.sh` disables cloud-init, removes root authorized keys, restricts SSH to public-key authentication for `ubuntu`, and installs the guest-only module/read-only 9p mount service. Review it before running. The guest requires the normal Ubuntu administrator sudo configuration for `ubuntu`; the capture bridge runs `sudo timeout 12 /home/ubuntu/legacy_load ...` noninteractively. Configure that sudo access for `ubuntu` inside the dedicated guest.
+`bootstrap.sh` disables cloud-init, removes root authorized keys, restricts SSH to public-key authentication for `ubuntu`, and installs the guest-only module/read-only 9p mount service. Review it before running. The guest requires the normal Ubuntu administrator sudo configuration for `ubuntu`; the capture bridge runs `sudo timeout --signal=KILL <remaining-operation-seconds>s /home/ubuntu/legacy_load ... --session` noninteractively. Configure that sudo access for `ubuntu` inside the dedicated guest. Rebuild the guest loader together with `frame_integrity.h` when upgrading the host helper: session protocol version 2 carries an ordered, per-frame integrity result and older session loaders are rejected.
 
 Boot the guest on the same physical machine using the arguments in `crates/driver/src/runtime.rs`: KVM, `host,+sgx,+sgx-tokenkey,-sgxlc`, 48 MiB EPC and loopback TCP port 2228. For initial provisioning, use a private read-only 9p share arranged as:
 
@@ -86,7 +86,8 @@ Build/register the root-only BIOS reader with DKMS. Run from the repository root
 
 ```sh
 sudo install -d /usr/src/gxfp51b7-bios-0.1
-sudo install -m 0644 kernel/goodix_bios_read.c kernel/Makefile kernel/dkms.conf \
+sudo install -m 0644 kernel/goodix_bios_read.c kernel/gxfp51b7_transport.c \
+  kernel/transport_protocol.h kernel/Makefile kernel/dkms.conf \
   /usr/src/gxfp51b7-bios-0.1/
 sudo dkms add -m gxfp51b7-bios -v 0.1
 sudo dkms install -m gxfp51b7-bios -v 0.1
@@ -95,6 +96,32 @@ sudo modprobe goodix_bios_read
 ```
 
 With Secure Boot, follow your distribution's module-signing process. Configure these two helpers to load at boot using `/etc/modules-load.d/gxfp51b7.conf`; its contents are `acpi_call` and `goodix_bios_read`, one name per line.
+
+Install the interrupt transport separately on the validated MACHC-WAX9. It
+acknowledges the EC receive interrupt through GPIO; this resolves the observed
+lockscreen keyboard/mouse freezes that reducing userspace polling did not fix.
+Its source is deliberately restricted to this hardware:
+
+```sh
+sudo install -d /usr/src/gxfp51b7-transport-0.3.0
+sudo install -m 0644 kernel/gxfp51b7_transport.c kernel/transport_protocol.h \
+  kernel/goodix_bios_read.c kernel/Makefile /usr/src/gxfp51b7-transport-0.3.0/
+sudo install -m 0644 kernel/transport-dkms.conf \
+  /usr/src/gxfp51b7-transport-0.3.0/dkms.conf
+sudo dkms add -m gxfp51b7-transport -v 0.3.0
+sudo dkms install -m gxfp51b7-transport -v 0.3.0
+sudo modprobe gxfp51b7_transport
+```
+
+The ACPI module alias loads the transport automatically on subsequent boots;
+DKMS rebuilds it for installed kernels with matching headers. Confirm
+`modprobe --resolve-alias "$(cat /sys/bus/platform/devices/GXFP51B7:00/modalias)"`
+includes `gxfp51b7_transport`, `/dev/gxfp51b7` is root-owned mode 0600, and
+`sudo build/gxfp51b7 capture-check --frames 8` reports transport `irq`.
+Stop fprintd before loading or unloading transports. If the character device is
+absent, the helper retains the bounded mapped fallback for diagnosis; that path
+does not supply the GPIO receive handshake and did not resolve this machine's
+lockscreen freeze.
 
 Then install, substituting your own local account:
 

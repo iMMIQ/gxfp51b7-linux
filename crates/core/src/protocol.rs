@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 use anyhow::{Result, ensure};
 
+/// Length of a complete transport packet, bounded before any body is read.
+pub fn packet_len(header: &[u8; 4], capacity: usize) -> Option<usize> {
+    let minimum = match header[0] {
+        0xa0 => 4,
+        0xb0 => 5,
+        _ => return None,
+    };
+    let payload = usize::from(u16::from_le_bytes([header[1], header[2]]));
+    let length = payload.checked_add(4)?;
+    (payload >= minimum
+        && length <= capacity
+        && header[..3].iter().fold(0_u8, |s, &v| s.wrapping_add(v)) == header[3])
+        .then_some(length)
+}
+
 pub fn encode(command: u8, payload: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(payload.len() + 1)?;
     let mut body = vec![command];
@@ -79,5 +94,27 @@ mod tests {
         assert!(encode(1, &vec![0; 65535]).is_err());
         assert!(rpc_header(&[0; 12]).is_err());
         assert!(tls_record(&[0xb0, 255, 255, 0xae]).is_none());
+    }
+
+    #[test]
+    fn transport_lengths_cover_large_images_and_reject_overflow_and_corruption() {
+        let capacity = 0x7000;
+        for (kind, payload, expected) in [
+            (0xa0, 4_u16, Some(8)),
+            (0xb0, 10602, Some(10606)),
+            (0xb0, 0x6ffc, Some(capacity)),
+            (0xb0, 0x6ffd, None),
+            (0xb0, u16::MAX, None),
+            (0xb0, 4, None),
+            (0xa0, 3, None),
+            (0, 16, None),
+        ] {
+            let [low, high] = payload.to_le_bytes();
+            let header = [kind, low, high, kind.wrapping_add(low).wrapping_add(high)];
+            assert_eq!(packet_len(&header, capacity), expected);
+            let mut corrupt = header;
+            corrupt[3] ^= 1;
+            assert_eq!(packet_len(&corrupt, capacity), None);
+        }
     }
 }

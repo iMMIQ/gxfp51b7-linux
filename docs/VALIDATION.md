@@ -1,5 +1,85 @@
 # Validation evidence
 
+## Lockscreen interrupt transport — 2026-10-19
+
+The MACHC-WAX9 with BIOS 1.24 and host kernel `7.2.11-arch1-1` showed
+intermittent password keystroke loss/delay and simultaneous pointer freezes
+while fingerprint acquisition ran at the lockscreen. Pausing acquisition
+removed the symptom. Disabling PSR did not help.
+
+The first candidate bounded mailbox reads, added receive/idle backoff and
+shared deadlines, and reused operation resources. Three alternating capture
+pairs reduced mean host process-tree CPU time from 0.303824 to 0.083668 seconds
+(72.5 percent; excluding the separate QEMU service). The instrumented baseline
+read 2293760 bytes per frame; candidate runs read 76812–109083 bytes. Separate
+traces and a small sample do not establish an acquisition-latency improvement.
+The operator still reproduced the lockscreen freeze. A second candidate
+retained SSH, enclaves and TLS within each operation, reducing an empty-sensor
+12-second verification from approximately 84 EC doorbells to 17. The operator
+still reproduced the freeze.
+
+Two isolated lockscreen tests then ran without normal acquisition: six SGX
+initializations during 8.583 seconds, without mailbox access or EC commands;
+and 5.608 seconds of mailbox-only reading at the old full-scan frequency,
+without SGX or EC commands. Neither reproduced the symptom. These tests
+separate the individual loads; they do not exclude every possible interaction.
+
+The original driver acknowledges receive publication with a five-millisecond
+low/high driver-out GPIO pulse. The previous Linux polling transport omitted
+this handshake. The new `gxfp51b7_transport` module uses the ACPI interrupt,
+copies each bounded packet before acknowledging it, and supplies a root-only
+record queue. With this transport and normal fingerprint collection restored,
+the operator reported that lockscreen lag and lost keystrokes disappeared.
+This result supports the receive/acknowledgement path as the practical fix;
+reducing polling/doorbells alone had failed the same manual check.
+
+An eight-frame IRQ capture sequence passed per-frame integrity and decoded
+5120 pixels from each 10560-byte source. The first frame took approximately
+2.335 seconds, subsequent frames approximately 0.15–0.17 seconds. Aggregate
+transport counts were 14 doorbells and 85359 received bytes. These are local
+capture timings, not matcher latency or an authentication accuracy study.
+Session protocol version 2 delivers reset-per-frame CRC flags in order before
+image export. Missing, stale, duplicate or error-marked integrity reports fail
+closed; stderr-channel ordering is not used as proof of image integrity.
+
+The transport is registered separately with DKMS as
+`gxfp51b7-transport/0.3.0`; its ACPI modalias resolves to the installed module.
+The character device is root-owned mode 0600. Automatic loading and DKMS
+registration have been checked; a reboot or a future-kernel build has not yet
+been exercised. The final host helper SHA-256 is
+`ad4d741072d52adc5d53f18183469ad05120800521ad5ad7b933dbe1cae89ad0`.
+The session-v2 guest loader SHA-256 is
+`482e2d018a525ebb6d68939b87600c2c1dbb5dbc73b9663a8e25fe6be23e600a`.
+The TOD adapter, matcher, enrollment and PAM configuration are unchanged.
+With the final IRQ transport, the operator confirmed successful lockscreen
+authentication with the existing enrolled right index finger. A temporary
+UI-only fingerprint-hint patch was present during that check and subsequently
+reverted at the operator's request. The original KDE greeter is restored;
+no KDE patch is shipped with this driver change. Both the input freeze and
+fingerprint unlock passed an actual lockscreen check. Reboot/resume testing
+remains separate.
+
+Final IRQ cancellation checks at 0.3 and 2.0 seconds completed `VerifyStop`
+in 12.125 and 15.398 milliseconds respectively, with zero remaining host
+workers and the existing enrolled-finger count unchanged. Background compiler
+work was running during these checks. The guest operation watchdog remains
+necessary; killing SSH does not prove instantaneous remote enclave termination.
+
+Validation passed 21 Rust tests, adapter-worker tests, the kernel framing/TX
+allowlist and guest integrity tests, native matcher checks, independent Python
+and parity checks, formatting, strict Clippy, dependency-use checks, Rust docs,
+Python/shell syntax and the release inventory. Generated kernel `*.mod.c`
+files are excluded from formatting so a prior module build does not break the
+source gate. Vendor Wine-vector checks that were not requested remain skipped.
+
+Root-private recovery copies retain the previous host helper at
+`/var/lib/gxfp51b7/recovery/20261019-lockscreen-load/gxfp51b7.before` and the
+previous guest loader at `/root/gxfp51b7-recovery/legacy_load.before-session`
+inside the guest. To roll back, stop fprintd, restore the original helper,
+unload `gxfp51b7_transport`, and remove its DKMS registration. The current guest
+loader retains the original one-shot invocation contract; original guest
+restoration is also available. Do not reset the sensor or recreate enrollment.
+
 ## Deployed v0.3 runtime — 2026-10-08
 
 The MACHC-WAX9 deployment was upgraded from v0.2 to source revision `6efa076`

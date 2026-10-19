@@ -4,7 +4,7 @@ CARGO ?= cargo
 PYTHON ?= python3
 CFLAGS ?= -O2 -Wall -Wextra -Werror
 BUILD := build
-C_SOURCES := fprint/*.c pam/pam_probe.c guest/legacy_load.c kernel/goodix_bios_read.c crates/backends/native/bridge.c
+C_SOURCES := fprint/*.c pam/pam_probe.c guest/*.c guest/*.h $(filter-out %.mod.c,$(wildcard kernel/*.c)) kernel/*.h crates/backends/native/bridge.c
 
 .PHONY: all rust fprint native-test test fmt fmt-check lint audit check clean kernel
 all: rust fprint $(BUILD)/pam_probe $(BUILD)/pam_sddm_probe
@@ -36,8 +36,16 @@ native-test:
 $(BUILD)/test_worker: fprint/test_worker.c fprint/gxfp51b7.c | $(BUILD)
 	$(CC) $(CFLAGS) $< $$(pkg-config --cflags --libs libfprint-2-tod-1 libfprint-2 gio-2.0) -o $@
 
-test: all $(BUILD)/test_worker native-test
+$(BUILD)/test_transport: kernel/test_protocol.c kernel/transport_protocol.h | $(BUILD)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD)/test_integrity: guest/test_integrity.c guest/frame_integrity.h | $(BUILD)
+	$(CC) $(CFLAGS) $< -o $@
+
+test: all $(BUILD)/test_worker $(BUILD)/test_transport $(BUILD)/test_integrity native-test
 	$(BUILD)/test_worker
+	$(BUILD)/test_transport
+	$(BUILD)/test_integrity
 	$(CARGO) test --workspace --locked
 	$(CARGO) build --release --example oracle -p gxfp-core --locked
 	PYTHONPATH=tests/reference $(PYTHON) -m unittest discover -s tests -p 'test_*.py' -v
