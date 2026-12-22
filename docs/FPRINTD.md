@@ -40,6 +40,7 @@ Start with the sensor clear. Then run:
 fprintd-enroll -f right-index-finger YOUR_ACCOUNT
 fprintd-list YOUR_ACCOUNT
 fprintd-verify -f right-index-finger YOUR_ACCOUNT
+fprintd-verify -f any YOUR_ACCOUNT   # 1:N identify across all enrolled fingers
 ```
 
 Use the same finger for all 12 accepted positions. Keep it in contact during a
@@ -47,12 +48,16 @@ capture, lift completely when requested, then vary contact position slightly.
 Repeated positions can generate a centering retry; an accepted position advances
 the stage counter. fprintd stores the completed private print under
 `/var/lib/fprint`. Enrollment ends after 50 attempts or 10 minutes. A capture has
-its own bounded timeout. Cancellation closes the worker and its subprocess group.
+its own bounded timeout. Cancellation interrupts hardware acquisition, and
+suspend/resume parks active completions cleanly until resume. Enable debug logs
+with `G_MESSAGES_DEBUG=libfprint-gxfp51b7`.
 
 Check a fresh enrolled-finger press, a different finger, an empty sensor and
 cancellation before changing the login configuration. Run `sudo gxfp51b7 doctor`
-to verify hardware, MicroVM, adapter, and PAM readiness, or `sudo gxfp51b7 capture-check`
-to verify a single capture and its background `drop`/`contrast` quality metrics.
+to verify hardware, MicroVM, fast-boot/token cache, adaptive `templateStudy`,
+adapter, and PAM readiness (supports `sddm`, `plasmalogin`, `sudo`, `kde`, and
+`polkit-1`), or `sudo gxfp51b7 capture-check` to verify a single capture and its
+background `drop`/`contrast` quality metrics.
 
 ## SDDM
 

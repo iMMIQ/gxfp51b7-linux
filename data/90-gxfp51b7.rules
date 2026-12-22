@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Keep the unified GXFP51B7 ACPI/EC transport device root-only and systemd-tagged.
+KERNEL=="gxfp51b7", SUBSYSTEM=="misc", MODE="0600", OWNER="root", GROUP="root", TAG+="systemd"

@@ -24,8 +24,14 @@ platform. The guest provides the signed enclave's compatible launch environment.
 ACPI device `GXFP51B7:00` uses namespace `\_SB.SPBA`. The reserved host mailbox
 starts at `0x40200000`, spans `0x8000` bytes and has receive offset `0x1000`.
 DSM GUID `cc58b68a-4479-4893-a8bb-961209db59e5`, revision 0, function 1 returns
-the sealed container; function 2 rings the EC doorbell. The BIOS helper verifies
-the container header, 885-byte length and DMI identity, and exposes mode 0600.
+the sealed container; function 2 rings the EC doorbell. The unified ACPI/EC
+platform driver (`kernel/gxfp51b7.c`, matched via `MODULE_DEVICE_TABLE(acpi, ...)`)
+validates DMI identity and resource bounds, maps the mailbox inside the kernel,
+and exposes a root-only (`0600`, `CAP_SYS_ADMIN`) `/dev/gxfp51b7` device with
+read-only DSM-1 `read()` and bounded mailbox `ioctl`s (`kernel/gxfp51b7_uapi.h`),
+eliminating `/proc/acpi/call` and `/dev/mem`. When `/dev/gxfp51b7` is absent,
+Rust falls back to the legacy `/dev/goodix_bios_sealed` + `/dev/mem` +
+`/proc/acpi/call` path.
 
 Rust validates the DMI model, ACPI resource and reserved mapping before acquiring
 an exclusive root-owned capture lock. The lock name remains compatible with the
@@ -54,11 +60,17 @@ The initial commissioning background resides in `background.json`; a
 background-only NPZ reader supports previously commissioned installations.
 
 The pinned upstream ChicagoHS algorithm supplies calibration, preprocessing,
-features, enrollment-position policy and type-24 matching. Enrollment refreshes
-the background after confirming an empty sensor and accepts 12 positions, bounded
-to 50 attempts and ten minutes. Verification uses upstream selector 207 and
-accepts a score greater than zero for one quality-accepted capture. The stored
-gallery remains fixed during verification.
+features, enrollment-position policy, type-24 matching, and adaptive
+`templateStudy` learning (expanding galleries from 12 up to 50 subtemplates,
+with redundancy-based slot replacement once full). Enrollment refreshes the
+background after confirming an empty sensor and accepts 12 positions, bounded
+to 50 attempts and ten minutes. Verification and 1:N identification use upstream
+selector 207, share prepared probes across candidates with matching
+background/calibration, and atomically persist eligible `templateStudy` updates
+under `/var/lib/gxfp51b7/studied/<sha256>.bin` keyed by the immutable base
+print in `fprintd`. During finger-wait acquisition, bounded EMA background
+adaptation absorbs empty-sensor thermal/oil drift within ±250 counts of the
+enrolled baseline.
 
 ## Libraries and boundaries
 
@@ -76,15 +88,25 @@ and is linked directly with `--gc-sections`.
 | fprintd, Linux-PAM | Standard print storage, authorization and login integration |
 
 The C TOD adapter (`fprint/gxfp51b7.c`) links ChicagoHS and `libgxfp.a` directly
-in-process via four C-ABI calls (`src/ffi.rs`), using an `atomic_bool` cancellation
-flag and reporting sanitized failure reasons to stderr/journal. Adapter limits are
-30 seconds for verification and 660 seconds for enrollment.
+in-process via five C-ABI calls (`src/ffi.rs`), implementing `enroll`, `verify`,
+1:N `identify`, `cancel`, and `suspend`/`resume`. It uses `<fpi-log.h>`
+(`G_LOG_DOMAIN="libfprint-gxfp51b7"`), forwards Rust diagnostic logs through
+`gxfp_set_logger`, binds action deadlines via `fpi_device_add_timeout()`
+(30 seconds for verification/identification and 660 seconds for enrollment),
+and parks completion cleanly across suspend/resume.
 
 The real EC sensor is discovered through the fixed environment value
-`FP_GXFP51B7_DEVICE=/dev/goodix_bios_sealed`. This uses libfprint's virtual discovery
-entry because its native udev paths cover USB, spidev and hidraw. Every capture
-still validates the actual machine and ACPI device. The SGX guest ABI, share tag
-and previously commissioned private paths retain their functional compatibility.
+`FP_GXFP51B7_DEVICE=/dev/gxfp51b7` (or legacy `/dev/goodix_bios_sealed`). This
+uses libfprint's virtual discovery entry because its native udev paths cover USB,
+spidev and hidraw, while `data/90-gxfp51b7.rules` manages `/dev/gxfp51b7`
+permissions and systemd tagging. When activated through `gxfp51b7-vm.socket`,
+`gxfp51b7 vm-exec` launches the 192 MiB MicroVM with `qboot.rom` (when
+available) over a private tmpdir socket, syncs the host-persisted 304-byte SGX
+Launch Token (`STOK`/`GTOK`) so the guest pre-loads a standby `WBDI_Enclave`
+without running Intel's Launch Enclave on cold boot, proxies requests cleanly,
+and powers the VM down after `GXFP_VM_IDLE_SECS` (default 300s) for 0 MiB idle
+memory. Optional `gxfp51b7-prewarm.service` and `data/gxfp51b7-sleep` listen
+for lock/resume signals to warm the MicroVM before finger contact.
 
 ## Authentication and commissioning
 

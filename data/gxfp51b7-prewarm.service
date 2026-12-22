@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+[Unit]
+Description=GXFP51B7 predictive MicroVM pre-warmer on lock/resume
+After=dbus.service gxfp51b7-vm.socket
+BindsTo=gxfp51b7-vm.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/gxfp51b7/gxfp51b7 watch-prewarm
+Restart=on-failure
+RestartSec=5
+MemoryMax=24M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=-/run/gxfp51b7-vm
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

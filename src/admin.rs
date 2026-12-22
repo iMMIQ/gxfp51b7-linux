@@ -3,29 +3,41 @@ use anyhow::{Result, bail, ensure};
 use clap::ValueEnum;
 use gxfp::{
     codec, hardware,
-    security::{self, ADAPTER, BIN_LINK, Config, DISK, ROOT, RPC_SOCK, SHARE, SLEEP_HOOK, STATE},
+    security::{
+        self, ADAPTER, BIN_LINK, Config, DISK, LAUNCH_TOKEN, LEGACY_BIOS_DEV, ROOT, RPC_SOCK,
+        SHARE, SLEEP_HOOK, STATE, STUDIED_DIR, UDEV_RULE, UNIFIED_DEV,
+    },
 };
 use nix::{
-    sys::signal::{Signal, killpg},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::signal::{SigHandler, Signal, kill, killpg, signal},
     unistd::Pid,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Read, Write},
-    os::unix::{
-        fs::{PermissionsExt, symlink},
-        process::CommandExt,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, FromRawFd},
+        unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wait_timeout::ChildExt;
 
 const BEGIN: &str = "# BEGIN GXFP51B7 fingerprint login\n";
 const END: &str = "# END GXFP51B7 fingerprint login\n";
+const QBOOT_ROM: &str = "/usr/share/qemu/qboot.rom";
+const PREWARM_UNIT: &str = "/etc/systemd/system/gxfp51b7-prewarm.service";
 const RPC_DROPIN: &str = "/etc/systemd/system/fprintd.service.d/20-gxfp51b7-rpc.conf";
 const RPC_DROPIN_CONTENT: &[u8] =
     b"# SPDX-License-Identifier: LGPL-3.0-or-later\n[Service]\nReadWritePaths=-/run/gxfp51b7-vm\n";
@@ -41,6 +53,7 @@ const ASSETS: [&str; 6] = [
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum PamTarget {
     Sddm,
+    Plasmalogin,
     Sudo,
     Kde,
     #[value(name = "polkit-1", alias = "polkit")]
@@ -55,11 +68,18 @@ pub(crate) enum PamAction {
 }
 
 impl PamTarget {
-    const ALL: [Self; 4] = [Self::Sddm, Self::Sudo, Self::Kde, Self::Polkit];
+    const ALL: [Self; 5] = [
+        Self::Sddm,
+        Self::Plasmalogin,
+        Self::Sudo,
+        Self::Kde,
+        Self::Polkit,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Sddm => "sddm",
+            Self::Plasmalogin => "plasmalogin",
             Self::Sudo => "sudo",
             Self::Kde => "kde-fingerprint",
             Self::Polkit => "polkit-1",
@@ -127,11 +147,20 @@ fn installed() -> Result<()> {
     security::root()?;
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     ensure!(
-        exe == Path::new(ROOT).join("gxfp51b7"),
+        exe == Path::new(ROOT).join("gxfp51b7") || exe == Path::new("/usr/bin/gxfp51b7"),
         "Use installed root command"
     );
     security::trusted(&exe)?;
     security::trusted(Path::new(STATE))
+}
+
+fn pam_probe_path() -> PathBuf {
+    let local = Path::new(ROOT).join("pam_probe");
+    if local.exists() {
+        local
+    } else {
+        PathBuf::from("/usr/lib/gxfp51b7/pam_probe")
+    }
 }
 
 fn service_active(unit: &str) -> bool {
@@ -142,7 +171,10 @@ fn service_active(unit: &str) -> bool {
 }
 
 fn active() -> Result<()> {
-    ensure!(service_active("gxfp51b7-vm.service"), "Start runtime first");
+    ensure!(
+        service_active("gxfp51b7-vm.service") || service_active("gxfp51b7-vm.socket"),
+        "Start runtime first"
+    );
     Ok(())
 }
 
@@ -315,13 +347,14 @@ fn fingerprint() -> Result<String> {
         "PAM test service mismatch"
     );
     let prints = enrolled_prints(&c.user)?;
+    let exe = fs::canonicalize(std::env::current_exe()?)?;
     let mut paths = vec![
         Path::new(STATE).join("config.json"),
         security::background_path(),
-        Path::new(ROOT).join("gxfp51b7"),
+        exe,
         pam_module()?,
         PathBuf::from(ADAPTER),
-        Path::new(ROOT).join("pam_probe"),
+        pam_probe_path(),
         PathBuf::from("/etc/pam.d/gxfp51b7-test"),
     ];
     paths.extend(prints);
@@ -384,7 +417,7 @@ pub(crate) fn check() -> Result<()> {
     ] {
         prompt(&format!("{msg}, then press Enter."))?;
         let pam = bounded(
-            Command::new(Path::new(ROOT).join("pam_probe"))
+            Command::new(pam_probe_path())
                 .arg(&c.user)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
@@ -454,8 +487,9 @@ pub(crate) fn pam(action: PamAction, target: Option<PamTarget>) -> Result<()> {
         }
         return Ok(());
     }
-    let target =
-        target.ok_or_else(|| anyhow::anyhow!("Specify PAM target: sddm, sudo, kde, polkit-1"))?;
+    let target = target.ok_or_else(|| {
+        anyhow::anyhow!("Specify PAM target: sddm, plasmalogin, sudo, kde, polkit-1")
+    })?;
     installed()?;
     match (action, target) {
         (PamAction::Enable, PamTarget::Sddm) => enable(),
@@ -502,7 +536,7 @@ pub(crate) fn pam(action: PamAction, target: Option<PamTarget>) -> Result<()> {
             println!("KDE lockscreen fingerprint PAM override removed.");
             Ok(())
         }
-        (PamAction::Enable, PamTarget::Sudo | PamTarget::Polkit) => {
+        (PamAction::Enable, PamTarget::Sudo | PamTarget::Polkit | PamTarget::Plasmalogin) => {
             active()?;
             let c = security::config()?;
             security::verify_account(&c.user, &c)?;
@@ -525,7 +559,7 @@ pub(crate) fn pam(action: PamAction, target: Option<PamTarget>) -> Result<()> {
             println!("{} fingerprint PAM enabled (max-tries=3).", target.name());
             Ok(())
         }
-        (PamAction::Disable, PamTarget::Sudo | PamTarget::Polkit) => {
+        (PamAction::Disable, PamTarget::Sudo | PamTarget::Polkit | PamTarget::Plasmalogin) => {
             let path = target.etc_path();
             if !path.exists() {
                 return Ok(());
@@ -547,6 +581,7 @@ pub(crate) fn disable() -> Result<()> {
     installed()?;
     for t in [
         PamTarget::Sddm,
+        PamTarget::Plasmalogin,
         PamTarget::Sudo,
         PamTarget::Polkit,
         PamTarget::Kde,
@@ -559,6 +594,12 @@ pub(crate) fn disable() -> Result<()> {
     c.enabled = false;
     save("config.json", &c)?;
     let _ = fs::remove_file(Path::new(STATE).join("live-validation.json"));
+    let _ = Command::new("/usr/bin/systemctl")
+        .args(["disable", "--now", "gxfp51b7-prewarm.service"])
+        .status();
+    let _ = Command::new("/usr/bin/systemctl")
+        .args(["disable", "--now", "gxfp51b7-vm.socket"])
+        .status();
     run_ok(
         "/usr/bin/systemctl",
         &["disable", "--now", "gxfp51b7-vm.service"],
@@ -568,7 +609,13 @@ pub(crate) fn disable() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn vm_exec() -> Result<()> {
+static VM_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_vm_stop(_sig: nix::libc::c_int) {
+    VM_STOP.store(true, Ordering::SeqCst);
+}
+
+fn qemu_base_cmd() -> Command {
     let mut cmd = Command::new("/usr/bin/qemu-system-x86_64");
     cmd.args([
         "-no-user-config",
@@ -588,30 +635,285 @@ pub(crate) fn vm_exec() -> Result<()> {
         "-monitor",
         "none",
     ]);
+    cmd
+}
+
+fn add_microvm_args(cmd: &mut Command, sock_path: &str) {
+    if Path::new(QBOOT_ROM).is_file() {
+        cmd.args(["-bios", QBOOT_ROM]);
+    }
+    cmd.args([
+        "-name",
+        "gxfp51b7-microvm",
+        "-m",
+        "192",
+        "-smp",
+        "1",
+        "-nic",
+        "none",
+        "-kernel",
+        &format!("{DISK}/vmlinuz"),
+        "-initrd",
+        &format!("{DISK}/initramfs.cpio.gz"),
+        "-append",
+        "console=ttyS0 quiet loglevel=0 tsc=reliable no_timer_check noreplace-smp 8250.nr_uarts=1 panic=1",
+        "-chardev",
+        &format!("socket,id=rpc,path={sock_path},server=on,wait=off"),
+        "-device",
+        "virtio-serial-pci",
+        "-device",
+        "virtserialport,chardev=rpc,name=gxfp51b7.rpc",
+    ]);
+}
+
+fn load_cached_launch_token() -> Option<[u8; 304]> {
+    let p = Path::new(LAUNCH_TOKEN);
+    let m = fs::symlink_metadata(p).ok()?;
+    if !m.is_file() || m.file_type().is_symlink() || m.mode() & 0o077 != 0 || m.len() != 304 {
+        return None;
+    }
+    let bytes = fs::read(p).ok()?;
+    let tok: [u8; 304] = bytes.try_into().ok()?;
+    (u32::from_le_bytes(tok[..4].try_into().ok()?) == 1).then_some(tok)
+}
+
+fn save_cached_launch_token(token: &[u8; 304]) {
+    let dir = Path::new(DISK);
+    let Ok(dm) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !dm.is_dir() || dm.file_type().is_symlink() || dm.mode() & 0o027 != 0 {
+        return;
+    }
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+        && tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .is_ok()
+        && tmp.write_all(token).is_ok()
+        && tmp.as_file().sync_all().is_ok()
+    {
+        let _ = tmp.persist(LAUNCH_TOKEN);
+    }
+}
+
+fn sync_launch_token(sock_path: &str, init_flags: u32) {
+    // Only v0.7+ guests advertise bit 3 (STOK/GTOK + standby enclave capability).
+    if (init_flags & 8) == 0 {
+        return;
+    }
+    let cached = load_cached_launch_token();
+    let mut need_fetch = cached.is_none();
+    if let Some(tok) = cached
+        && let Ok(mut s) = UnixStream::connect(sock_path)
+    {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut msg = Vec::with_capacity(308);
+        msg.extend_from_slice(b"STOK");
+        msg.extend_from_slice(&tok);
+        if s.write_all(&msg).is_ok() && s.flush().is_ok() {
+            let mut rep = [0u8; 8];
+            if s.read_exact(&mut rep).is_ok() && &rep[..4] == b"PONG" {
+                let flags = u32::from_le_bytes(rep[4..8].try_into().unwrap_or([0; 4]));
+                // If hardware rejected the cached token, guest regenerated a fresh one.
+                need_fetch = (flags & 4) == 0 || (flags & 16) == 0;
+            }
+        }
+    }
+    if need_fetch && let Ok(mut s) = UnixStream::connect(sock_path) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(12)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        if s.write_all(b"GTOK").is_ok() && s.flush().is_ok() {
+            let mut hdr = [0u8; 8];
+            if s.read_exact(&mut hdr).is_ok() && &hdr[..4] == b"GTOK" {
+                let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4]));
+                if len == 304 {
+                    let mut tok = [0u8; 304];
+                    if s.read_exact(&mut tok).is_ok()
+                        && u32::from_le_bytes(tok[..4].try_into().unwrap_or([0; 4])) == 1
+                    {
+                        save_cached_launch_token(&tok);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wait_qemu_ready(sock_path: &str, child: &mut Child, timeout: Duration) -> Result<u32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if VM_STOP.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        if let Some(status) = child.try_wait()? {
+            bail!("MicroVM exited during startup: {status}");
+        }
+        if let Ok(mut s) = UnixStream::connect(sock_path) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            if s.write_all(b"PING").is_ok() && s.flush().is_ok() {
+                let mut rep = [0u8; 8];
+                if s.read_exact(&mut rep).is_ok() && &rep[..4] == b"PONG" {
+                    let flags = u32::from_le_bytes(rep[4..8].try_into()?);
+                    if (flags & 3) == 3 {
+                        return Ok(flags);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bail!("MicroVM readiness timed out")
+}
+
+fn splice_streams(client: UnixStream, qemu: UnixStream) {
+    let Ok(mut c_rd) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut c_wr) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut q_rd) = qemu.try_clone() else {
+        return;
+    };
+    let Ok(mut q_wr) = qemu.try_clone() else {
+        return;
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = io::copy(&mut c_rd, &mut q_wr);
+            let _ = q_wr.shutdown(Shutdown::Both);
+        });
+        s.spawn(|| {
+            let _ = io::copy(&mut q_rd, &mut c_wr);
+            let _ = c_wr.shutdown(Shutdown::Both);
+        });
+    });
+}
+
+fn stop_qemu(child: &mut Child, internal_sock: &str) {
+    if child.try_wait().ok().flatten().is_none() {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+        }
+        if child
+            .wait_timeout(Duration::from_secs(5))
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let _ = fs::remove_file(internal_sock);
+}
+
+fn socket_activated_fd() -> Option<i32> {
+    let pid_ok = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(std::process::id());
+    let fds_ok = std::env::var("LISTEN_FDS").ok().as_deref() == Some("1");
+    (pid_ok && fds_ok).then_some(3)
+}
+
+fn run_socket_activated_vm(listen_fd: i32) -> Result<()> {
+    // Prevent QEMU from inheriting the systemd socket fd (QEMU unlinks Unix sockets on exit).
+    // SAFETY: `listen_fd` is the valid inherited systemd socket fd validated via LISTEN_PID/LISTEN_FDS.
+    let rc = unsafe { nix::libc::fcntl(listen_fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+    ensure!(rc == 0, "Failed to mark systemd socket FD_CLOEXEC");
+    // SAFETY: ownership of `listen_fd` was transferred to this process by systemd.
+    let listener = unsafe { UnixListener::from_raw_fd(listen_fd) };
+    listener.set_nonblocking(true)?;
+
+    VM_STOP.store(false, Ordering::SeqCst);
+    // SAFETY: `on_vm_stop` only executes an async-signal-safe atomic store.
+    unsafe {
+        let _ = signal(Signal::SIGTERM, SigHandler::Handler(on_vm_stop));
+        let _ = signal(Signal::SIGINT, SigHandler::Handler(on_vm_stop));
+    }
+
+    let internal_sock = "/tmp/gxfp-qemu.sock";
+    let _ = fs::remove_file(internal_sock);
+    let mut cmd = qemu_base_cmd();
+    add_microvm_args(&mut cmd, internal_sock);
+    let mut child = cmd.spawn()?;
+
+    let init_flags = match wait_qemu_ready(internal_sock, &mut child, Duration::from_secs(25)) {
+        Ok(flags) => flags,
+        Err(e) => {
+            stop_qemu(&mut child, internal_sock);
+            return Err(e);
+        }
+    };
+    if !VM_STOP.load(Ordering::SeqCst) {
+        sync_launch_token(internal_sock, init_flags);
+    }
+
+    let idle_secs: u64 = std::env::var("GXFP_VM_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut last_activity = Instant::now();
+
+    let result = loop {
+        if VM_STOP.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            break Err(anyhow::anyhow!("MicroVM exited unexpectedly: {status}"));
+        }
+        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(1000u16)) {
+            Ok(0) => {
+                if idle_secs > 0 && last_activity.elapsed() >= Duration::from_secs(idle_secs) {
+                    break Ok(());
+                }
+            }
+            Ok(_) => match listener.accept() {
+                Ok((client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let conn_deadline = Instant::now() + Duration::from_secs(2);
+                    let qemu = loop {
+                        match UnixStream::connect(internal_sock) {
+                            Ok(s) => break Ok(s),
+                            Err(e) if Instant::now() < conn_deadline => {
+                                let _ = e;
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    if let Ok(qemu_stream) = qemu {
+                        splice_streams(client, qemu_stream);
+                    }
+                    last_activity = Instant::now();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => break Err(e.into()),
+            },
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+
+    stop_qemu(&mut child, internal_sock);
+    result
+}
+
+pub(crate) fn vm_exec() -> Result<()> {
+    if hardware::microvm_configured()
+        && let Some(fd) = socket_activated_fd()
+    {
+        return run_socket_activated_vm(fd);
+    }
+    let mut cmd = qemu_base_cmd();
     if hardware::microvm_configured() {
         let _ = fs::remove_file(RPC_SOCK);
-        cmd.args([
-            "-name",
-            "gxfp51b7-microvm",
-            "-m",
-            "192",
-            "-smp",
-            "1",
-            "-nic",
-            "none",
-            "-kernel",
-            &format!("{DISK}/vmlinuz"),
-            "-initrd",
-            &format!("{DISK}/initramfs.cpio.gz"),
-            "-append",
-            "console=ttyS0 quiet panic=1",
-            "-chardev",
-            &format!("socket,id=rpc,path={RPC_SOCK},server=on,wait=off"),
-            "-device",
-            "virtio-serial-pci",
-            "-device",
-            "virtserialport,chardev=rpc,name=gxfp51b7.rpc",
-        ]);
+        add_microvm_args(&mut cmd, RPC_SOCK);
     } else {
         cmd.args([
             "-name",
@@ -632,13 +934,91 @@ pub(crate) fn vm_exec() -> Result<()> {
     Err(anyhow::anyhow!("Failed to exec QEMU: {err}"))
 }
 
+pub(crate) fn prewarm() -> Result<()> {
+    security::root()?;
+    if !hardware::microvm_configured() || !Path::new(RPC_SOCK).exists() {
+        return Ok(());
+    }
+    let flags = hardware::probe_socket(Duration::from_secs(20))?;
+    ensure!((flags & 3) == 3, "MicroVM unhealthy during prewarm");
+    Ok(())
+}
+
+pub(crate) fn watch_prewarm() -> Result<()> {
+    security::root()?;
+    VM_STOP.store(false, Ordering::SeqCst);
+    // SAFETY: `on_vm_stop` only executes an async-signal-safe atomic store.
+    unsafe {
+        let _ = signal(Signal::SIGTERM, SigHandler::Handler(on_vm_stop));
+        let _ = signal(Signal::SIGINT, SigHandler::Handler(on_vm_stop));
+    }
+    let mut child = Command::new("/usr/bin/busctl")
+        .args([
+            "--system",
+            "monitor",
+            "--match",
+            "type='signal',interface='org.freedesktop.login1.Session',member='Lock'",
+            "--match",
+            "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Missing busctl output"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut in_prepare_for_sleep = false;
+    let mut last_warm = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(Instant::now);
+
+    while !VM_STOP.load(Ordering::SeqCst) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trigger = if line.contains("member=Lock") {
+                    in_prepare_for_sleep = false;
+                    true
+                } else if line.contains("member=PrepareForSleep") {
+                    in_prepare_for_sleep = true;
+                    false
+                } else if in_prepare_for_sleep && line.contains("boolean false") {
+                    in_prepare_for_sleep = false;
+                    true
+                } else {
+                    false
+                };
+                if trigger
+                    && last_warm.elapsed() >= Duration::from_secs(5)
+                    && hardware::microvm_configured()
+                    && Path::new(RPC_SOCK).exists()
+                    && !service_active("gxfp51b7-vm.service")
+                {
+                    last_warm = Instant::now();
+                    let _ = hardware::probe_socket(Duration::from_secs(20));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
 pub(crate) fn runtime_ready(quick: bool) -> Result<()> {
     security::root()?;
-    let limit = Duration::from_secs(if quick { 5 } else { 45 });
+    let limit = Duration::from_secs(if quick { 8 } else { 45 });
     let deadline = Instant::now() + limit;
     if hardware::microvm_configured() || Path::new(RPC_SOCK).exists() {
         while Instant::now() < deadline {
-            if let Ok(flags) = hardware::probe_socket(Duration::from_secs(2))
+            if let Ok(flags) = hardware::probe_socket(Duration::from_secs(5))
                 && (flags & 3) == 3
             {
                 let cached = if (flags & 4) != 0 { "yes" } else { "no" };
@@ -696,74 +1076,124 @@ pub(crate) fn doctor() -> Result<()> {
     }
 
     let drv = Path::new("/sys/devices/platform/GXFP51B7:00/driver");
-    if drv.exists() {
-        let name = fs::read_link(drv)
+    let drv_name = drv.exists().then(|| {
+        fs::read_link(drv)
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "unknown".into());
+            .unwrap_or_else(|| "unknown".into())
+    });
+
+    if Path::new(UNIFIED_DEV).exists() {
+        let dev_ok = security::trusted_char_dev(Path::new(UNIFIED_DEV)).is_ok();
         report(
-            Some(false),
-            "platform-driver",
-            &format!(
-                "Conflicting driver bound: {name} (fix: echo GXFP51B7:00 | sudo tee /sys/bus/platform/drivers/{name}/unbind)"
-            ),
+            Some(dev_ok),
+            "kernel-driver",
+            if dev_ok {
+                "Unified /dev/gxfp51b7 ACPI/EC driver active (no acpi_call or /dev/mem needed)"
+            } else {
+                "/dev/gxfp51b7 permissions or ownership unsafe (expected root 0600)"
+            },
         );
     } else {
-        report(Some(true), "platform-driver", "No conflicting driver bound");
+        if let Some(name) = drv_name {
+            let unbind = Path::new("/sys/bus/platform/drivers")
+                .join(&name)
+                .join("unbind");
+            let fix = if unbind.exists() {
+                format!("echo GXFP51B7:00 | sudo tee {}", unbind.display())
+            } else {
+                format!("sudo modprobe -r {}", name.replace('-', "_"))
+            };
+            report(
+                Some(false),
+                "platform-driver",
+                &format!("Conflicting driver bound: {name} (fix: {fix})"),
+            );
+        } else {
+            report(
+                Some(true),
+                "platform-driver",
+                "No conflicting driver bound (legacy mode)",
+            );
+        }
+
+        let iomem = fs::read_to_string("/proc/iomem").unwrap_or_default();
+        let has_mb = iomem.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(a, b)| a.trim() == "40200000-40207fff" && b.trim() == "GXFP51B7:00")
+        });
+        report(
+            Some(has_mb),
+            "mailbox-iomem",
+            if has_mb {
+                "40200000-40207fff reserved"
+            } else {
+                "Reserved mailbox missing in /proc/iomem (run doctor as root)"
+            },
+        );
+
+        let acpi_ok = Path::new("/proc/acpi/call").exists();
+        report(
+            Some(acpi_ok),
+            "acpi_call",
+            if acpi_ok {
+                "/proc/acpi/call available (legacy; unified gxfp51b7 DKMS removes this)"
+            } else {
+                "Missing (install unified gxfp51b7 DKMS or run: sudo modprobe acpi_call)"
+            },
+        );
+
+        let bios_ok = Path::new(LEGACY_BIOS_DEV).exists();
+        report(
+            Some(bios_ok),
+            "bios-sealed",
+            if bios_ok {
+                "/dev/goodix_bios_sealed available"
+            } else {
+                "Missing (install unified gxfp51b7 DKMS or run: sudo modprobe goodix_bios_read)"
+            },
+        );
     }
 
-    let iomem = fs::read_to_string("/proc/iomem").unwrap_or_default();
-    let has_mb = iomem.lines().any(|l| {
-        l.split_once(':')
-            .is_some_and(|(a, b)| a.trim() == "40200000-40207fff" && b.trim() == "GXFP51B7:00")
-    });
-    report(
-        Some(has_mb),
-        "mailbox-iomem",
-        if has_mb {
-            "40200000-40207fff reserved"
-        } else {
-            "Reserved mailbox missing in /proc/iomem (run doctor as root)"
-        },
-    );
-
-    let acpi_ok = Path::new("/proc/acpi/call").exists();
-    report(
-        Some(acpi_ok),
-        "acpi_call",
-        if acpi_ok {
-            "/proc/acpi/call available"
-        } else {
-            "Missing (fix: sudo modprobe acpi_call)"
-        },
-    );
-
-    let bios_ok = Path::new("/dev/goodix_bios_sealed").exists();
-    report(
-        Some(bios_ok),
-        "bios-sealed",
-        if bios_ok {
-            "/dev/goodix_bios_sealed available"
-        } else {
-            "Missing (fix: sudo modprobe goodix_bios_read)"
-        },
-    );
-
     let vm_up = service_active("gxfp51b7-vm.service");
-    if !vm_up {
+    let sock_up = service_active("gxfp51b7-vm.socket");
+    if sock_up && !vm_up && hardware::microvm_configured() {
+        let sock_ok = security::trusted_vm_socket(Path::new(RPC_SOCK)).is_ok();
+        report(
+            Some(sock_ok),
+            "runtime-vm",
+            if sock_ok {
+                "MicroVM socket-activated (idle, 0 MiB RAM; wakes on demand)"
+            } else {
+                "gxfp51b7-vm.socket active, but /run/gxfp51b7-vm/rpc.sock failed trust check"
+            },
+        );
+    } else if !vm_up {
         report(
             Some(false),
             "runtime-vm",
-            "gxfp51b7-vm.service inactive (fix: sudo systemctl start gxfp51b7-vm.service)",
+            "gxfp51b7-vm inactive (fix: sudo systemctl enable --now gxfp51b7-vm.socket)",
         );
     } else if hardware::microvm_configured() {
-        match hardware::probe_socket(Duration::from_secs(2)) {
+        match hardware::probe_socket(Duration::from_secs(5)) {
             Ok(flags) if (flags & 3) == 3 => report(
                 Some(true),
                 "runtime-vm",
                 &format!(
-                    "MicroVM active (192 MiB, virtio-serial, launch token cached: {})",
-                    if (flags & 4) != 0 { "yes" } else { "no" }
+                    "MicroVM active (192 MiB, virtio-serial{}, token: {}, standby enclave: {})",
+                    if sock_up { ", socket-activated" } else { "" },
+                    if (flags & 4) != 0 {
+                        "cached"
+                    } else {
+                        "pending"
+                    },
+                    if (flags & 16) != 0 {
+                        "ready"
+                    } else if (flags & 8) != 0 {
+                        "warming"
+                    } else {
+                        "legacy-guest"
+                    }
                 ),
             ),
             Ok(flags) => report(
@@ -826,6 +1256,49 @@ pub(crate) fn doctor() -> Result<()> {
         );
     }
 
+    let qboot_ok = Path::new(QBOOT_ROM).is_file();
+    let tok_ok = Path::new(LAUNCH_TOKEN).is_file();
+    let prewarm_up = service_active("gxfp51b7-prewarm.service");
+    report(
+        Some(true),
+        "fast-boot",
+        &format!(
+            "qboot={}, persistent-token={}, prewarm-watcher={}",
+            if qboot_ok { "yes" } else { "seabios" },
+            if tok_ok { "cached" } else { "none-yet" },
+            if prewarm_up { "active" } else { "inactive" }
+        ),
+    );
+
+    if nix::unistd::Uid::effective().is_root() {
+        let studied_count = fs::read_dir(STUDIED_DIR)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+                    .count()
+            })
+            .unwrap_or(0);
+        report(
+            Some(true),
+            "template-study",
+            &format!(
+                "Adaptive ChicagoHS learning enabled (50-slot capacity, {studied_count} studied gallery file(s))"
+            ),
+        );
+    }
+
+    let udev_ok = Path::new(UDEV_RULE).is_file()
+        || Path::new("/usr/lib/udev/rules.d/90-gxfp51b7.rules").is_file();
+    report(
+        if udev_ok { Some(true) } else { None },
+        "udev-rules",
+        if udev_ok {
+            "90-gxfp51b7.rules installed"
+        } else {
+            "Not installed (run upgrade or install package)"
+        },
+    );
+
     let sleep_ok = Path::new(SLEEP_HOOK).is_file();
     report(
         if sleep_ok { Some(true) } else { None },
@@ -878,12 +1351,17 @@ pub(crate) fn upgrade(source: &Path, restart_vm: bool) -> Result<()> {
     fs::create_dir_all(&bdir)?;
     fs::set_permissions(&bdir, fs::Permissions::from_mode(0o700))?;
     let unit_path = Path::new("/etc/systemd/system/gxfp51b7-vm.service");
+    let sock_unit_path = Path::new("/etc/systemd/system/gxfp51b7-vm.socket");
+    let prewarm_unit_path = Path::new(PREWARM_UNIT);
     for (p, name) in [
         (Path::new(ROOT).join("gxfp51b7"), "gxfp51b7"),
         (Path::new(ROOT).join("pam_probe"), "pam_probe"),
         (PathBuf::from(ADAPTER), "libfprint-gxfp51b7.so"),
         (unit_path.to_path_buf(), "gxfp51b7-vm.service"),
+        (sock_unit_path.to_path_buf(), "gxfp51b7-vm.socket"),
+        (prewarm_unit_path.to_path_buf(), "gxfp51b7-prewarm.service"),
         (PathBuf::from(SLEEP_HOOK), "gxfp51b7-sleep"),
+        (PathBuf::from(UDEV_RULE), "90-gxfp51b7.rules"),
     ] {
         if p.is_file() {
             atomic_write(&bdir.join(name), &fs::read(&p)?, 0o600)?;
@@ -909,6 +1387,29 @@ pub(crate) fn upgrade(source: &Path, restart_vm: bool) -> Result<()> {
     let new_unit = include_bytes!("../data/gxfp51b7-vm.service");
     let unit_changed = fs::read(unit_path).ok().as_deref() != Some(new_unit.as_slice());
     atomic_write(unit_path, new_unit, 0o644)?;
+    atomic_write(
+        sock_unit_path,
+        include_bytes!("../data/gxfp51b7-vm.socket"),
+        0o644,
+    )?;
+    atomic_write(
+        prewarm_unit_path,
+        include_bytes!("../data/gxfp51b7-prewarm.service"),
+        0o644,
+    )?;
+
+    if let Some(up) = Path::new(UDEV_RULE).parent()
+        && up.is_dir()
+    {
+        atomic_write(
+            Path::new(UDEV_RULE),
+            include_bytes!("../data/90-gxfp51b7.rules"),
+            0o644,
+        )?;
+        let _ = Command::new("/usr/bin/udevadm")
+            .args(["control", "--reload-rules"])
+            .status();
+    }
 
     let dropin_dir = Path::new("/etc/systemd/system/fprintd.service.d");
     fs::create_dir_all(dropin_dir)?;
@@ -939,6 +1440,11 @@ pub(crate) fn upgrade(source: &Path, restart_vm: bool) -> Result<()> {
             &["restart", "gxfp51b7-vm.service"],
             "gxfp51b7-vm restart failed",
         )?;
+    }
+    if service_active("gxfp51b7-prewarm.service") {
+        let _ = Command::new("/usr/bin/systemctl")
+            .args(["restart", "gxfp51b7-prewarm.service"])
+            .status();
     }
     println!("Upgraded cleanly (backup: {}).", bdir.display());
     Ok(())
@@ -1093,6 +1599,16 @@ pub(crate) fn install(bundle: &Path, user: &str, source: &Path) -> Result<()> {
         0o644,
     )?;
     atomic_write(
+        Path::new("/etc/systemd/system/gxfp51b7-vm.socket"),
+        include_bytes!("../data/gxfp51b7-vm.socket"),
+        0o644,
+    )?;
+    atomic_write(
+        Path::new(PREWARM_UNIT),
+        include_bytes!("../data/gxfp51b7-prewarm.service"),
+        0o644,
+    )?;
+    atomic_write(
         Path::new("/etc/systemd/system/fprintd.service.d/gxfp51b7.conf"),
         include_bytes!("../data/fprintd-gxfp51b7.conf"),
         0o644,
@@ -1102,6 +1618,15 @@ pub(crate) fn install(bundle: &Path, user: &str, source: &Path) -> Result<()> {
         test_service(&pam_mod).as_bytes(),
         0o644,
     )?;
+    if let Some(up) = Path::new(UDEV_RULE).parent()
+        && up.is_dir()
+    {
+        atomic_write(
+            Path::new(UDEV_RULE),
+            include_bytes!("../data/90-gxfp51b7.rules"),
+            0o644,
+        )?;
+    }
     if let Some(sp) = Path::new(SLEEP_HOOK).parent()
         && sp.is_dir()
     {

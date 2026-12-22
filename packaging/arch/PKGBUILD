@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+pkgbase=gxfp51b7
+pkgname=('gxfp51b7-tod' 'gxfp51b7-dkms')
+pkgver=0.7.0
+pkgrel=1
+arch=('x86_64')
+url='https://github.com/iMMIQ/gxfp51b7-linux'
+license=('LGPL-3.0-or-later' 'GPL-2.0-only')
+makedepends=('cargo' 'gcc' 'pkgconf' 'libfprint-tod' 'glib2' 'pam')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  make all
+}
+
+check() {
+  cd "$startdir/../.."
+  make test
+}
+
+package_gxfp51b7-tod() {
+  pkgdesc='libfprint-2 TOD fingerprint driver and MicroVM runtime for HUAWEI MACHC-WAX9 (GXFP51B7)'
+  depends=('libfprint-tod' 'fprintd' 'glib2' 'pam' 'qemu-system-x86')
+  optdepends=(
+    'gxfp51b7-dkms: unified ACPI/EC kernel driver (removes acpi_call and /dev/mem)'
+  )
+
+  cd "$startdir/../.."
+  install -Dm755 build/gxfp51b7 "$pkgdir/usr/bin/gxfp51b7"
+  install -Dm755 build/pam_probe "$pkgdir/usr/lib/gxfp51b7/pam_probe"
+  install -Dm644 build/libfprint-gxfp51b7.so \
+    "$pkgdir/usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so"
+
+  sed 's|/usr/local/lib/gxfp51b7/gxfp51b7|/usr/bin/gxfp51b7|g' \
+    data/gxfp51b7-vm.service \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/gxfp51b7-vm.service"
+  sed 's|/usr/local/lib/gxfp51b7/gxfp51b7|/usr/bin/gxfp51b7|g' \
+    data/gxfp51b7-prewarm.service \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/gxfp51b7-prewarm.service"
+  install -Dm644 data/gxfp51b7-vm.socket \
+    "$pkgdir/usr/lib/systemd/system/gxfp51b7-vm.socket"
+  install -Dm644 data/fprintd-gxfp51b7.conf \
+    "$pkgdir/usr/lib/systemd/system/fprintd.service.d/gxfp51b7.conf"
+  sed 's|/usr/local/lib/gxfp51b7/gxfp51b7|/usr/bin/gxfp51b7|g' \
+    data/gxfp51b7-sleep \
+    | install -Dm755 /dev/stdin "$pkgdir/usr/lib/systemd/system-sleep/gxfp51b7"
+  install -Dm644 data/90-gxfp51b7.rules \
+    "$pkgdir/usr/lib/udev/rules.d/90-gxfp51b7.rules"
+  install -Dm644 data/gxfp51b7-sysusers.conf \
+    "$pkgdir/usr/lib/sysusers.d/gxfp51b7.conf"
+}
+
+package_gxfp51b7-dkms() {
+  pkgdesc='Unified root-only ACPI/EC fingerprint transport DKMS module for GXFP51B7'
+  license=('GPL-2.0-only')
+  depends=('dkms')
+
+  cd "$startdir/../.."
+  local dkms_dir="$pkgdir/usr/src/gxfp51b7-$pkgver"
+  install -Dm644 kernel/gxfp51b7.c "$dkms_dir/gxfp51b7.c"
+  install -Dm644 kernel/gxfp51b7_uapi.h "$dkms_dir/gxfp51b7_uapi.h"
+  install -Dm644 kernel/goodix_bios_read.c "$dkms_dir/goodix_bios_read.c"
+  install -Dm644 kernel/Makefile "$dkms_dir/Makefile"
+  install -Dm644 kernel/dkms.conf "$dkms_dir/dkms.conf"
+  install -Dm644 kernel/COPYING "$dkms_dir/COPYING"
+}

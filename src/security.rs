@@ -18,10 +18,15 @@ pub const ROOT: &str = "/usr/local/lib/gxfp51b7";
 pub const BIN_LINK: &str = "/usr/local/bin/gxfp51b7";
 pub const ADAPTER: &str = "/usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so";
 pub const STATE: &str = "/var/lib/gxfp51b7";
+pub const STUDIED_DIR: &str = "/var/lib/gxfp51b7/studied";
 pub const SHARE: &str = "/usr/local/share/gxfp51b7-guest";
 pub const DISK: &str = "/var/lib/gxfp51b7-vm";
+pub const LAUNCH_TOKEN: &str = "/var/lib/gxfp51b7-vm/wbdi-launch.token";
 pub const RPC_SOCK: &str = "/run/gxfp51b7-vm/rpc.sock";
 pub const SLEEP_HOOK: &str = "/usr/lib/systemd/system-sleep/gxfp51b7";
+pub const UNIFIED_DEV: &str = "/dev/gxfp51b7";
+pub const LEGACY_BIOS_DEV: &str = "/dev/goodix_bios_sealed";
+pub const UDEV_RULE: &str = "/etc/udev/rules.d/90-gxfp51b7.rules";
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -78,6 +83,19 @@ pub fn trusted_vm_socket(path: &Path) -> Result<()> {
     ensure!(
         sm.file_type().is_socket() && allowed(sm.uid()) && sm.mode() & 0o077 == 0,
         "Unsafe VM RPC socket: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn trusted_char_dev(path: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        !m.file_type().is_symlink()
+            && m.file_type().is_char_device()
+            && m.uid() == 0
+            && m.mode() & 0o077 == 0,
+        "Unsafe device node: {}",
         path.display()
     );
     Ok(())

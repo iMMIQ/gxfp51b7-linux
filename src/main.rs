@@ -42,6 +42,8 @@ enum Cmd {
         source: PathBuf,
     },
     VmExec,
+    Prewarm,
+    WatchPrewarm,
     RuntimeReady {
         #[arg(long)]
         quick: bool,
@@ -65,6 +67,8 @@ fn main() {
             source,
         } => admin::install(&bundle, &user, &source),
         Cmd::VmExec => admin::vm_exec(),
+        Cmd::Prewarm => admin::prewarm(),
+        Cmd::WatchPrewarm => admin::watch_prewarm(),
         Cmd::RuntimeReady { quick } => admin::runtime_ready(quick),
         Cmd::CaptureCheck => (|| {
             let t = Instant::now();

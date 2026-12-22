@@ -82,27 +82,28 @@ The final bundle contains `assets.json`, its six vendor assets, `id_ed25519`, pi
 
 ## 4. Install host helpers and runtime
 
-Build/register the root-only BIOS reader with DKMS. Run from the repository root:
+Build/register the unified root-only ACPI/EC driver with DKMS (replaces both `acpi_call` and `goodix_bios_read`, and auto-loads via ACPI modalias `GXFP51B7`). Run from the repository root:
 
 ```sh
-sudo install -d /usr/src/gxfp51b7-bios-0.1
-sudo install -m 0644 kernel/goodix_bios_read.c kernel/Makefile kernel/dkms.conf \
-  /usr/src/gxfp51b7-bios-0.1/
-sudo dkms add -m gxfp51b7-bios -v 0.1
-sudo dkms install -m gxfp51b7-bios -v 0.1
-sudo modprobe acpi_call
-sudo modprobe goodix_bios_read
+sudo install -d /usr/src/gxfp51b7-0.6.0
+sudo install -m 0644 kernel/gxfp51b7.c kernel/gxfp51b7_uapi.h \
+  kernel/goodix_bios_read.c kernel/Makefile kernel/dkms.conf kernel/COPYING \
+  /usr/src/gxfp51b7-0.6.0/
+sudo dkms add -m gxfp51b7 -v 0.6.0
+sudo dkms install -m gxfp51b7 -v 0.6.0
+sudo modprobe gxfp51b7
 ```
 
-With Secure Boot, follow your distribution's module-signing process. Configure these two helpers to load at boot using `/etc/modules-load.d/gxfp51b7.conf`; its contents are `acpi_call` and `goodix_bios_read`, one name per line.
+With Secure Boot, follow your distribution's module-signing process. On Arch-based distributions, you can alternatively build and install the split packages (`gxfp51b7-tod` and `gxfp51b7-dkms`) with `cd packaging/arch && makepkg -si`, or build/install via Meson (`meson setup build-meson --prefix=/usr && meson compile -C build-meson && sudo meson install -C build-meson`).
 
-Then install, substituting your own local account:
+For a manual `/usr/local` install, substitute your own local account:
 
 ```sh
 make
 sudo build/gxfp51b7 install \
   --bundle /absolute/private/fingerprint-bundle --user YOUR_ACCOUNT
-sudo systemctl enable --now gxfp51b7-vm.service
+sudo systemctl enable --now gxfp51b7-vm.socket   # on-demand MicroVM (0 MiB idle)
+# or: sudo systemctl enable --now gxfp51b7-vm.service
 ```
 
 The Rust installer targets a fresh deployment using the tested Arch paths. It copies reviewed binaries into root-owned directories, creates the dedicated `gxfpvm` service account and installs a separate PAM test service. SDDM enablement is a later step after live validation. Existing deployments follow the [migration guide](MIGRATING.md). Installation writes files in stages; if a preparation error interrupts it, inspect and remove the newly installed project files before retrying.

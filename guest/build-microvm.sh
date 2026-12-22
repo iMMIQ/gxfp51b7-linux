@@ -131,7 +131,7 @@ done
 EOF
 chmod 0755 "$ROOTFS/init"
 
-(cd "$ROOTFS" && find . -print0 | cpio --null -o --format=newc --owner=0:0 2>/dev/null | gzip -9 > "$WORK/initramfs.cpio.gz")
+(cd "$ROOTFS" && find . -print0 | cpio --null -o --format=newc --owner=0:0 2>/dev/null | gzip -1 > "$WORK/initramfs.cpio.gz")
 
 mkdir -p "$OUT_DIR"
 install -m 0640 "$STAGE/vmlinuz" "$OUT_DIR/vmlinuz.new"

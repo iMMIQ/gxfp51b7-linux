@@ -15,9 +15,9 @@ authenticates SDDM. Enrollment collects 12 accepted positions of the same finger
 | Laptop / BIOS | Huawei MACHC-WAX9 / 1.24 |
 | CPU | Intel Core i7-10510U, SGX enabled |
 | Sensor / firmware | ChicagoHS `0x2504` / `GF_9ELIBE_EC_19024` |
-| Host | EndeavourOS x86_64, kernel `7.2.9-arch1-1` |
-| Login manager | SDDM 0.21, Arch `system-login` PAM layout |
-| Isolated runtime | QEMU/KVM MicroVM (192 MiB RAM, kernel `5.4.0-216-generic`, `virtio-serial`) or legacy Ubuntu 20.04 guest |
+| Host | EndeavourOS x86_64, kernel `7.3.9-arch1-1` |
+| Login manager | SDDM 0.21 / KDE Plasma Login Manager (`plasmalogin`), Arch `system-login` PAM layout |
+| Isolated runtime | QEMU/KVM MicroVM (192 MiB RAM, `qboot`, socket-activated 0 MiB idle + predictive pre-warm, persisted Launch Token, `virtio-serial`) or legacy Ubuntu 20.04 guest |
 
 Installation validates the machine identity and reserved ACPI resources.
 
@@ -46,10 +46,12 @@ cargo install cargo-machete --version 0.9.2 --locked
 make check
 ```
 
-`make check` builds the release executable, adapter and probes, runs Rust and
-native tests, checks independent decoding/quality references, and runs Rust/C/Python
-formatting, strict Clippy, Ruff, dependency usage and documentation checks.
-`make kernel` and the guest build cover their platform-specific components.
+`make check` builds the release executable, TOD adapter and probes, runs the
+offline `libfprint` TOD replay test (`probe`, `enroll`, `verify`, `identify`,
+`suspend`/`resume`), runs Rust unit tests, and checks Rust/C/Python formatting,
+strict Clippy, Ruff, and Rustdoc. `make kernel` builds the unified ACPI/EC
+module (`gxfp51b7.ko`), and `meson.build` / `packaging/arch/PKGBUILD` provide
+distro-native build and packaging entrypoints.
 
 ## Installation and use
 
@@ -62,7 +64,8 @@ the adapter and standard client interfaces.
 sudo gxfp51b7 doctor
 fprintd-enroll -f right-index-finger YOUR_ACCOUNT
 fprintd-verify -f right-index-finger YOUR_ACCOUNT
-sudo gxfp51b7 pam enable sudo      # optional: sudo / kde / polkit-1 / sddm
+sudo gxfp51b7 pam enable sudo      # optional: sudo / kde / polkit-1 / sddm / plasmalogin
+sudo gxfp51b7 prewarm              # optional: wake socket-activated MicroVM on demand
 sudo gxfp51b7 upgrade              # atomic in-place upgrade from a fresh build
 ```
 
@@ -73,14 +76,16 @@ a mismatch or timeout. The tested eos-breeze theme supports this flow.
 ## Repository
 
 ```text
-src/            single Rust crate (codec, hardware mailbox/SGX capture, security, CLI, C-ABI)
-fprint/         libfprint TOD adapter directly linking ChicagoHS and Rust libgxfp
+src/            single Rust crate (codec, hardware /dev/gxfp51b7 & legacy mailbox, SGX capture, security, CLI, C-ABI)
+fprint/         libfprint TOD adapter (enroll, verify, 1:N identify, suspend/resume, fpi-log)
 third_party/    pinned upstream ChicagoHS submodule (libfprint-goodix-spi @ 010a665f)
 pam/            standard PAM authentication/account probe
-kernel/         BIOS sealed-container reader and DKMS configuration
-guest/          signed-enclave ABI loader and guest bootstrap
+kernel/         unified ACPI/EC platform driver (gxfp51b7.c + UAPI), legacy BIOS reader, and DKMS config
+guest/          signed-enclave ABI loader, MicroVM builder, and guest bootstrap
+tests/          offline libfprint TOD replay test and synthetic sensor mock
+packaging/      distro packaging recipes (Arch split PKGBUILD: gxfp51b7-tod + gxfp51b7-dkms)
 tools/          vendor asset verification and SGXS extractor
-data/           service configuration
+data/           systemd service/socket/prewarm, fprintd drop-in, udev rules, sysusers, sleep hook
 docs/           installation, architecture, security and validation records
 ```
 

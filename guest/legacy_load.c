@@ -23,6 +23,14 @@
 #define CMD_PING 0x474E4950U
 #define CMD_PONG 0x474E4F50U
 #define CMD_CAPR 0x52504143U
+#define CMD_STOK 0x4B4F5453U
+#define CMD_GTOK 0x4B4F5447U
+
+#define STATUS_ISGX (1U << 0)
+#define STATUS_WBDI (1U << 1)
+#define STATUS_TOKEN (1U << 2)
+#define STATUS_TOKEN_RPC (1U << 3)
+#define STATUS_STANDBY (1U << 4)
 
 static int rpc_in_fd = STDIN_FILENO;
 static int rpc_out_fd = STDOUT_FILENO;
@@ -369,12 +377,44 @@ static int load_wbdi_cached(const char *le_sgxs, const char *le_sig,
   return load(wbdi_sgxs, wbdi_sig, token, e);
 }
 
-static int run_capture(const char *const paths[5], uint8_t token[304],
-                       int *has_token, int persist_file) {
-  struct enclave e = {0};
+static int preload_standby(const char *const paths[5], uint8_t token[304],
+                           int *has_token, int persist_file,
+                           struct enclave *standby) {
+  if (standby->fd > 0)
+    return 0;
   if (load_wbdi_cached(paths[0], paths[1], paths[2], paths[3], paths[4], token,
-                       has_token, persist_file, &e) ||
-      initialize(&e)) {
+                       has_token, persist_file, standby) ||
+      initialize(standby)) {
+    unload(standby);
+    return -1;
+  }
+  return 0;
+}
+
+static uint32_t daemon_status(const char *const paths[5], int has_token,
+                              const struct enclave *standby) {
+  uint32_t st = STATUS_TOKEN_RPC;
+  if (access("/dev/isgx", R_OK | W_OK) == 0)
+    st |= STATUS_ISGX;
+  if (access(paths[4], R_OK) == 0)
+    st |= STATUS_WBDI;
+  if (has_token)
+    st |= STATUS_TOKEN;
+  if (standby && standby->fd > 0)
+    st |= STATUS_STANDBY;
+  return st;
+}
+
+static int run_capture(const char *const paths[5], uint8_t token[304],
+                       int *has_token, int persist_file,
+                       struct enclave *standby) {
+  struct enclave e = {0};
+  if (standby && standby->fd > 0) {
+    e = *standby;
+    memset(standby, 0, sizeof(*standby));
+  } else if (load_wbdi_cached(paths[0], paths[1], paths[2], paths[3], paths[4],
+                              token, has_token, persist_file, &e) ||
+             initialize(&e)) {
     unload(&e);
     return 1;
   }
@@ -422,10 +462,7 @@ static int run_daemon(const char *dev_path, const char *const paths[5]) {
   daemon_mode = 1;
   uint8_t token[304] = {0};
   int has_token = 0;
-  if (generate_token(paths[0], paths[1], paths[2], paths[3], token) == 0)
-    has_token = 1;
-  else
-    fprintf(stderr, "Launch token pre-warm deferred\n");
+  struct enclave standby = {0};
 
   sigset_t io_set;
   sigemptyset(&io_set);
@@ -481,15 +518,29 @@ static int run_daemon(const char *dev_path, const char *const paths[5]) {
       continue;
     }
     if (cmd == CMD_PING) {
-      uint32_t st = 0;
-      if (access("/dev/isgx", R_OK | W_OK) == 0)
-        st |= 1U;
-      if (access(paths[4], R_OK) == 0)
-        st |= 2U;
-      if (has_token)
-        st |= 4U;
-      uint32_t rep[2] = {CMD_PONG, st};
+      uint32_t rep[2] = {CMD_PONG, daemon_status(paths, has_token, &standby)};
       (void)write_exact(fd, rep, sizeof(rep));
+    } else if (cmd == CMD_STOK) {
+      uint8_t incoming[304] = {0};
+      if (read_exact(fd, incoming, sizeof(incoming)) != 0)
+        continue;
+      unload(&standby);
+      if (u32(incoming) == 1) {
+        memcpy(token, incoming, sizeof(token));
+        has_token = 1;
+      } else {
+        has_token = 0;
+      }
+      (void)preload_standby(paths, token, &has_token, 0, &standby);
+      uint32_t rep[2] = {CMD_PONG, daemon_status(paths, has_token, &standby)};
+      (void)write_exact(fd, rep, sizeof(rep));
+    } else if (cmd == CMD_GTOK) {
+      if (!has_token)
+        (void)preload_standby(paths, token, &has_token, 0, &standby);
+      uint32_t len = has_token ? 304U : 0U;
+      uint32_t rep[2] = {CMD_GTOK, len};
+      if (write_exact(fd, rep, sizeof(rep)) == 0 && len > 0)
+        (void)write_exact(fd, token, len);
     } else if (cmd == CMD_CAPR) {
       uint32_t len = 0;
       if (read_exact(fd, &len, 4) != 0 || len != 885)
@@ -497,11 +548,14 @@ static int run_daemon(const char *dev_path, const char *const paths[5]) {
       if (read_exact(fd, sealed_input, 885) != 0)
         continue;
       sealed_len = 885;
-      (void)run_capture(paths, token, &has_token, 0);
+      (void)run_capture(paths, token, &has_token, 0, &standby);
       memset(sealed_input, 0, sizeof(sealed_input));
       sealed_len = 0;
+      if (has_token)
+        (void)preload_standby(paths, token, &has_token, 0, &standby);
     }
   }
+  unload(&standby);
   close(fd);
   return 1;
 }
@@ -524,7 +578,7 @@ int main(int argc, char **argv) {
   uint8_t token[304] = {0};
   int has_token = 0;
   const char *paths[5] = {argv[1], argv[2], argv[3], argv[4], argv[5]};
-  int rc = run_capture(paths, token, &has_token, 1);
+  int rc = run_capture(paths, token, &has_token, 1, NULL);
   memset(sealed_input, 0, sizeof(sealed_input));
   return rc;
 }

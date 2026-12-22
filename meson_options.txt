@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+option('tod_driversdir', type: 'string', value: '',
+       description: 'Override libfprint-2 TOD drivers directory')
+option('systemd_unitdir', type: 'string', value: '',
+       description: 'Override systemd system unit directory')
+option('systemd_sleepdir', type: 'string', value: '/usr/lib/systemd/system-sleep',
+       description: 'systemd-sleep hook directory')
+option('udev_rulesdir', type: 'string', value: '',
+       description: 'Override udev rules directory')
+option('sysusers_dir', type: 'string', value: '/usr/lib/sysusers.d',
+       description: 'systemd-sysusers directory')

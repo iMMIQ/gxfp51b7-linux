@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::{
-        fd::AsFd,
+        fd::{AsFd, AsRawFd},
         unix::{
             fs::{MetadataExt, OpenOptionsExt},
             net::UnixStream,
@@ -19,13 +19,25 @@ use std::{
     },
     path::Path,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wait_timeout::ChildExt;
 
 const SIZE: usize = 0x8000;
 const RX: usize = 0x1000;
+const IOC_MAILBOX_READ: nix::libc::c_ulong = 0xc010_4701;
+const IOC_MAILBOX_SEND: nix::libc::c_ulong = 0x4010_4702;
+
+#[repr(C)]
+struct MailboxXfer {
+    offset: u32,
+    length: u32,
+    data: u64,
+}
 const SSH_CTRL: &str = "/run/lock/gxfp51b7-ssh.sock";
 const SSH_BASE: [&str; 16] = [
     "-o",
@@ -46,15 +58,26 @@ const SSH_BASE: [&str; 16] = [
     "ControlPath=/run/lock/gxfp51b7-ssh.sock",
 ];
 
-struct Mailbox {
-    map: MmapRaw,
-    _lock: Flock<File>,
+enum Mailbox {
+    Kernel(Flock<File>),
+    Legacy { map: MmapRaw, _lock: Flock<File> },
 }
 
 impl Mailbox {
     fn open() -> Result<Self> {
         security::root()?;
         security::check_platform()?;
+        let unified = Path::new(security::UNIFIED_DEV);
+        if unified.exists() {
+            security::trusted_char_dev(unified)?;
+            let dev = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(unified)?;
+            let lock = Flock::lock(dev, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| e)?;
+            return Ok(Self::Kernel(lock));
+        }
         ensure!(
             !Path::new("/sys/devices/platform/GXFP51B7:00/driver").exists(),
             "Diagnostic driver bound"
@@ -90,7 +113,7 @@ impl Mailbox {
             .write(true)
             .custom_flags(nix::libc::O_SYNC)
             .open("/dev/mem")?;
-        Ok(Self {
+        Ok(Self::Legacy {
             map: MmapOptions::new()
                 .offset(0x40200000)
                 .len(SIZE)
@@ -104,42 +127,98 @@ impl Mailbox {
             offset <= SIZE && len <= SIZE - offset,
             "Read outside mailbox"
         );
-        // SAFETY: validated offsets inside reserved EC mapping; volatile reads avoid aliasing.
-        Ok((offset..offset + len)
-            .map(|i| unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) })
-            .collect())
+        match self {
+            Self::Kernel(dev) => {
+                let mut buf = vec![0u8; len];
+                let mut xfer = MailboxXfer {
+                    offset: u32::try_from(offset)?,
+                    length: u32::try_from(len)?,
+                    data: buf.as_mut_ptr() as u64,
+                };
+                // SAFETY: `dev` is a valid `/dev/gxfp51b7` fd and `buf` is writable for `len` bytes.
+                let rc = unsafe { nix::libc::ioctl(dev.as_raw_fd(), IOC_MAILBOX_READ, &mut xfer) };
+                ensure!(
+                    rc == 0,
+                    "Kernel mailbox read failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                Ok(buf)
+            }
+            Self::Legacy { map, .. } => {
+                // SAFETY: validated offsets inside reserved EC mapping; volatile reads avoid aliasing.
+                Ok((offset..offset + len)
+                    .map(|i| unsafe { std::ptr::read_volatile(map.as_ptr().add(i)) })
+                    .collect())
+            }
+        }
     }
 
     fn send(&mut self, packet: &[u8]) -> Result<()> {
         ensure!(packet.len() <= RX, "Transmit outside mailbox");
-        for (i, &v) in packet.iter().enumerate() {
-            // SAFETY: validated TX bounds under exclusive host lock; volatile byte write.
-            unsafe { std::ptr::write_volatile(self.map.as_mut_ptr().add(i), v) };
+        match self {
+            Self::Kernel(dev) => {
+                let xfer = MailboxXfer {
+                    offset: 0,
+                    length: u32::try_from(packet.len())?,
+                    data: packet.as_ptr() as u64,
+                };
+                // SAFETY: `dev` is a valid `/dev/gxfp51b7` fd and `packet` is readable for `packet.len()` bytes.
+                let rc = unsafe { nix::libc::ioctl(dev.as_raw_fd(), IOC_MAILBOX_SEND, &xfer) };
+                ensure!(
+                    rc == 0,
+                    "Kernel mailbox send failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                Ok(())
+            }
+            Self::Legacy { map, .. } => {
+                for (i, &v) in packet.iter().enumerate() {
+                    // SAFETY: validated TX bounds under exclusive host lock; volatile byte write.
+                    unsafe { std::ptr::write_volatile(map.as_mut_ptr().add(i), v) };
+                }
+                fs::write(
+                    "/proc/acpi/call",
+                    r"\_SB.SPBA._DSM b8ab658cc79449348a8bb961209db59e5 0 2 {}",
+                )?;
+                ensure!(
+                    !fs::read_to_string("/proc/acpi/call")?.starts_with("Error"),
+                    "ACPI doorbell failed"
+                );
+                Ok(())
+            }
         }
-        fs::write(
-            "/proc/acpi/call",
-            r"\_SB.SPBA._DSM b8ab658cc79449348a8bb961209db59e5 0 2 {}",
-        )?;
-        ensure!(
-            !fs::read_to_string("/proc/acpi/call")?.starts_with("Error"),
-            "ACPI doorbell failed"
-        );
-        Ok(())
+    }
+
+    fn read_rx_frame(&self, max_len: usize) -> Result<Option<(u8, Vec<u8>)>> {
+        let hdr = self.snapshot(RX, 4)?;
+        let hdr_arr: [u8; 4] = hdr
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Short mailbox header"))?;
+        let Some((tag, total)) = codec::frame_header(&hdr_arr, max_len) else {
+            return Ok(None);
+        };
+        let raw = self.snapshot(RX, total)?;
+        if raw[..4] != hdr_arr {
+            return Ok(None);
+        }
+        Ok(Some((tag, raw)))
     }
 
     fn tls_hello(&mut self, cancel: Option<&AtomicBool>) -> Result<()> {
-        let before = self.snapshot(RX, 0x1000)?;
+        let before = self
+            .read_rx_frame(0x1000)?
+            .map(|(_, raw)| raw)
+            .unwrap_or_default();
         self.send(&codec::encode_cmd(0xd0, &[0, 0])?)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             check_cancel(cancel)?;
-            let raw = self.snapshot(RX, 0x1000)?;
-            if raw != before
+            if let Some((0xb0, raw)) = self.read_rx_frame(0x1000)?
+                && raw != before
                 && let Some(rec) = codec::tls_record(&raw)
                 && rec.len() >= 48
                 && rec[0] == 22
                 && rec[5] == 1
-                && raw[..rec.len() + 4] != before[..rec.len() + 4]
             {
                 return Ok(());
             }
@@ -214,9 +293,14 @@ struct Records {
 
 impl Records {
     fn poll(&mut self, device: &Mailbox) -> Result<()> {
-        let raw = device.snapshot(RX, SIZE - RX)?;
-        if codec::decode_cmd(&raw) == Some((0x90, &[1, 1][..])) {
-            self.configured = true;
+        let Some((tag, raw)) = device.read_rx_frame(SIZE - RX)? else {
+            return Ok(());
+        };
+        if tag == 0xa0 {
+            if codec::decode_cmd(&raw) == Some((0x90, &[1, 1][..])) {
+                self.configured = true;
+            }
+            return Ok(());
         }
         if let Some(rec) = codec::tls_record(&raw) {
             if self.previous.as_deref() == Some(rec) {
@@ -400,16 +484,41 @@ fn connect_microvm(cancel: Option<&AtomicBool>, deadline: Instant) -> Result<Uni
     }
 }
 
+static SEALED_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+
+pub fn read_sealed_container() -> Result<Vec<u8>> {
+    let dev = if Path::new(security::UNIFIED_DEV).exists() {
+        Path::new(security::UNIFIED_DEV)
+    } else {
+        Path::new(security::LEGACY_BIOS_DEV)
+    };
+    security::trusted_char_dev(dev)?;
+    let sealed = fs::read(dev)?;
+    ensure!(
+        sealed.len() == 885 && sealed[..4] == [4, 0, 2, 0],
+        "Unexpected BIOS sealed container"
+    );
+    Ok(sealed)
+}
+
+fn read_sealed_container_cached() -> Result<&'static [u8]> {
+    if let Some(cached) = SEALED_CACHE.get() {
+        return Ok(cached.as_slice());
+    }
+    let sealed = read_sealed_container()?;
+    let _ = SEALED_CACHE.set(sealed);
+    Ok(SEALED_CACHE
+        .get()
+        .expect("sealed container initialized")
+        .as_slice())
+}
+
 pub fn capture(private: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
     security::root()?;
     security::trusted(&private.join("chicago-default-config.bin"))?;
     let cfg = fs::read(private.join("chicago-default-config.bin"))?;
     ensure!(cfg.len() == 256, "Invalid configuration");
-    let sealed = fs::read("/dev/goodix_bios_sealed")?;
-    ensure!(
-        sealed.len() == 885 && sealed[..4] == [4, 0, 2, 0],
-        "Unexpected BIOS sealed container"
-    );
+    let sealed = read_sealed_container_cached()?;
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut dev = Mailbox::open()?;
 
@@ -419,7 +528,7 @@ pub fn capture(private: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
         let mut req = Vec::with_capacity(8 + sealed.len());
         req.extend_from_slice(b"CAPR");
         req.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-        req.extend_from_slice(&sealed);
+        req.extend_from_slice(sealed);
         respond(&mut writer, &req)?;
         let mut logs = Vec::new();
         let src = run_rpc(
@@ -452,7 +561,7 @@ pub fn capture(private: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("Missing guest pipe"))?;
-    respond(&mut stdin, &sealed)?;
+    respond(&mut stdin, sealed)?;
     let mut rpc_logs = Vec::new();
     let src = run_rpc(
         &mut stdout,
@@ -474,4 +583,29 @@ pub fn capture(private: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
     ensure!(status.success(), "Capture integrity validation failed");
     verify_logs(&msgs)?;
     Ok(src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_uapi_abi_matches_header() {
+        assert_eq!(std::mem::size_of::<MailboxXfer>(), 16);
+        assert_eq!(std::mem::align_of::<MailboxXfer>(), 8);
+        assert_eq!(
+            IOC_MAILBOX_READ,
+            (3 << 30)
+                | ((std::mem::size_of::<MailboxXfer>() as u64) << 16)
+                | ((b'G' as u64) << 8)
+                | 1
+        );
+        assert_eq!(
+            IOC_MAILBOX_SEND,
+            (1 << 30)
+                | ((std::mem::size_of::<MailboxXfer>() as u64) << 16)
+                | ((b'G' as u64) << 8)
+                | 2
+        );
+    }
 }

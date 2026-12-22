@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.0 — 2026-12-22
+
+- **Hot-path Transport & Cold-Start Optimizations**:
+  - Replaced 28 KiB full-mailbox polling with 4-byte frame-header probing (`codec::frame_header()` + `Mailbox::read_rx_frame()`) and pre-allocated kernel `rx_buf` in `kernel/gxfp51b7.c`, eliminating per-ioctl `kvmalloc`/`kvfree` and slashing MMIO reads during idle polling by >1000×.
+  - Cached the boot-immutable 885-byte BIOS sealed container in process memory (`OnceLock`) to avoid redundant ACPI `_DSM` evaluations on every capture frame.
+  - Added host-persisted SGX Launch Token RPC (`STOK`/`GTOK` stored at `/var/lib/gxfp51b7-vm/wbdi-launch.token`, backward compatible with v0.5/v0.6 guest images) plus standby `WBDI_Enclave` pre-loading in `guest/legacy_load.c` so captures skip per-frame `ECREATE`/`EADD`/`EINIT` and cold boots skip Intel Launch Enclave execution.
+  - Enabled fast `qboot.rom` firmware (when `/usr/share/qemu/qboot.rom` is present), low-overhead MicroVM kernel parameters, and faster `gzip -1` initramfs decompression in `guest/build-microvm.sh`.
+- **Adaptive Recognition & Background Drift Calibration**:
+  - Wired upstream ChicagoHS `templateStudy` adaptive learning (`append_study` up to 50 subtemplates + capacity-full `select_capacity_replacement`/`replace_study`) with root-private atomic sidecars (`/var/lib/gxfp51b7/studied/<sha256>.bin`, zero modifications to `fprintd`).
+  - Added bounded EMA empty-sensor background drift calibration (`codec::adapt_background()`, clamped to ±250 counts around factory baseline) inside `gxfp_acquire()` to absorb thermal and skin-oil drift without baseline poisoning.
+  - Shared prepared ChicagoHS probes across 1:N `identify` candidates that have identical `(background, calibration)` data, and refined retry feedback (`FP_DEVICE_RETRY_CENTER_FINGER` vs `FP_DEVICE_RETRY_GENERAL`).
+- **Predictive Pre-warming & Modern KDE Plasma Support**:
+  - Added `gxfp51b7 prewarm`, `gxfp51b7 watch-prewarm`, `data/gxfp51b7-prewarm.service` (listening to `org.freedesktop.login1` `Lock` and `PrepareForSleep` signals), and asynchronous post-resume pre-warming in `data/gxfp51b7-sleep` to combine 0 MiB idle RAM with instant wake-to-unlock responsiveness.
+  - Added `plasmalogin` PAM target support (`gxfp51b7 pam enable|disable|status plasmalogin`) for KDE Plasma 6.6+ Plasma Login Manager, and expanded `gxfp51b7 doctor` diagnostics (`fast-boot`, `template-study`, standby enclave status).
+
+## 0.6.0 — 2026-12-22
+
+- Modernized the `libfprint-2` TOD driver (`fprint/gxfp51b7.c` and `src/ffi.rs`): added 1:N `identify` multi-finger support, unified GLib logging (`FP_COMPONENT` / `<fpi-log.h>` with Rust FFI log forwarding), `suspend`/`resume` action parking, `fpi_device_add_timeout()` lifecycle timers, and fixed an unspecified C argument evaluation-order bug in `gxfp_print_encode` during enrollment.
+- Added `systemd` Socket Activation (`data/gxfp51b7-vm.socket`) and host-side idle auto-shutdown (`GXFP_VM_IDLE_SECS=300`) in `gxfp51b7 vm-exec` so the SGX MicroVM sleeps at 0 MiB RAM when idle and wakes on demand without touching the listening socket.
+- Added a unified root-only ACPI/EC `platform_driver` (`kernel/gxfp51b7.c`, `kernel/gxfp51b7_uapi.h`, `MODULE_DEVICE_TABLE(acpi, ...)`, `/dev/gxfp51b7`) and `data/90-gxfp51b7.rules` udev rules, removing the need for `/proc/acpi/call` and `/dev/mem` while retaining automatic fallback to legacy `goodix_bios_read` + `acpi_call`.
+- Added community-standard packaging and build support: `meson.build`, `meson_options.txt`, `data/gxfp51b7-sysusers.conf`, and Arch split-package `packaging/arch/PKGBUILD` (`gxfp51b7-tod` + `gxfp51b7-dkms`).
+- Added an offline end-to-end `libfprint` TOD replay test (`tests/replay_test.c`, `tests/mock_transport.c`, `make replay-test`) exercising `probe`, `open`, `enroll` (×2), `verify` (+/-), `identify` (1:N +/-), and `suspend`/`resume` without hardware or root privileges.
+
 ## 0.5.0 — 2026-12-22
 
 - Added a minimal read-only SGX MicroVM runtime (`guest/build-microvm.sh`, 192 MiB RAM, 1 vCPU, ~15.6 MB image, ~1s cold boot, zero network/SSH) communicating over `virtio-serial` (`/run/gxfp51b7-vm/rpc.sock`), while keeping automatic fallback to legacy Ubuntu SSH guests (enhanced with SSH `ControlMaster` multiplexing).

@@ -1,14 +1,15 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 [Unit]
 Description=GXFP51B7 isolated fingerprint runtime
-After=systemd-modules-load.service
+After=systemd-modules-load.service gxfp51b7-vm.socket
 
 [Service]
 Type=exec
 User=gxfpvm
 Group=gxfpvm
 SupplementaryGroups=kvm sgx
+Environment=GXFP_VM_IDLE_SECS=300
 ExecStart=/usr/local/lib/gxfp51b7/gxfp51b7 vm-exec
-ExecStartPost=+/usr/local/lib/gxfp51b7/gxfp51b7 runtime-ready
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=55
@@ -17,6 +18,7 @@ StateDirectory=gxfp51b7-vm
 StateDirectoryMode=0750
 RuntimeDirectory=gxfp51b7-vm
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -37,3 +39,4 @@ LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target
+Also=gxfp51b7-vm.socket
