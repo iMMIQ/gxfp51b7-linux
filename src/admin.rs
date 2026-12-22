@@ -36,7 +36,6 @@ use wait_timeout::ChildExt;
 
 const BEGIN: &str = "# BEGIN GXFP51B7 fingerprint login\n";
 const END: &str = "# END GXFP51B7 fingerprint login\n";
-const QBOOT_ROM: &str = "/usr/share/qemu/qboot.rom";
 const PREWARM_UNIT: &str = "/etc/systemd/system/gxfp51b7-prewarm.service";
 const RPC_DROPIN: &str = "/etc/systemd/system/fprintd.service.d/20-gxfp51b7-rpc.conf";
 const RPC_DROPIN_CONTENT: &[u8] =
@@ -639,9 +638,7 @@ fn qemu_base_cmd() -> Command {
 }
 
 fn add_microvm_args(cmd: &mut Command, sock_path: &str) {
-    if Path::new(QBOOT_ROM).is_file() {
-        cmd.args(["-bios", QBOOT_ROM]);
-    }
+    // SeaBIOS (default) is required to lock IA32_FEATURE_CONTROL MSR for SGX1 guests.
     cmd.args([
         "-name",
         "gxfp51b7-microvm",
@@ -1256,15 +1253,13 @@ pub(crate) fn doctor() -> Result<()> {
         );
     }
 
-    let qboot_ok = Path::new(QBOOT_ROM).is_file();
     let tok_ok = Path::new(LAUNCH_TOKEN).is_file();
     let prewarm_up = service_active("gxfp51b7-prewarm.service");
     report(
         Some(true),
         "fast-boot",
         &format!(
-            "qboot={}, persistent-token={}, prewarm-watcher={}",
-            if qboot_ok { "yes" } else { "seabios" },
+            "persistent-token={}, prewarm-watcher={}",
             if tok_ok { "cached" } else { "none-yet" },
             if prewarm_up { "active" } else { "inactive" }
         ),

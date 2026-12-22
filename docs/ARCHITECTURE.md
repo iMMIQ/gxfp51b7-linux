@@ -100,13 +100,13 @@ The real EC sensor is discovered through the fixed environment value
 uses libfprint's virtual discovery entry because its native udev paths cover USB,
 spidev and hidraw, while `data/90-gxfp51b7.rules` manages `/dev/gxfp51b7`
 permissions and systemd tagging. When activated through `gxfp51b7-vm.socket`,
-`gxfp51b7 vm-exec` launches the 192 MiB MicroVM with `qboot.rom` (when
-available) over a private tmpdir socket, syncs the host-persisted 304-byte SGX
-Launch Token (`STOK`/`GTOK`) so the guest pre-loads a standby `WBDI_Enclave`
-without running Intel's Launch Enclave on cold boot, proxies requests cleanly,
-and powers the VM down after `GXFP_VM_IDLE_SECS` (default 300s) for 0 MiB idle
-memory. Optional `gxfp51b7-prewarm.service` and `data/gxfp51b7-sleep` listen
-for lock/resume signals to warm the MicroVM before finger contact.
+`gxfp51b7 vm-exec` launches the 192 MiB MicroVM over a private tmpdir socket,
+syncs the host-persisted 304-byte SGX Launch Token (`STOK`/`GTOK`) so the guest
+pre-loads a standby `WBDI_Enclave` without running Intel's Launch Enclave on
+cold boot, proxies requests cleanly, and powers the VM down after
+`GXFP_VM_IDLE_SECS` (default 300s) for 0 MiB idle memory. Optional
+`gxfp51b7-prewarm.service` and `data/gxfp51b7-sleep` listen for lock/resume
+signals to warm the MicroVM before finger contact.
 
 ## Authentication and commissioning
 

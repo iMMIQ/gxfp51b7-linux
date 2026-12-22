@@ -17,7 +17,7 @@ authenticates SDDM. Enrollment collects 12 accepted positions of the same finger
 | Sensor / firmware | ChicagoHS `0x2504` / `GF_9ELIBE_EC_19024` |
 | Host | EndeavourOS x86_64, kernel `7.3.9-arch1-1` |
 | Login manager | SDDM 0.21 / KDE Plasma Login Manager (`plasmalogin`), Arch `system-login` PAM layout |
-| Isolated runtime | QEMU/KVM MicroVM (192 MiB RAM, `qboot`, socket-activated 0 MiB idle + predictive pre-warm, persisted Launch Token, `virtio-serial`) or legacy Ubuntu 20.04 guest |
+| Isolated runtime | QEMU/KVM MicroVM (192 MiB RAM, socket-activated 0 MiB idle + predictive pre-warm, persisted Launch Token + standby WBDI enclave, `virtio-serial`) or legacy Ubuntu 20.04 guest |
 
 Installation validates the machine identity and reserved ACPI resources.
 
