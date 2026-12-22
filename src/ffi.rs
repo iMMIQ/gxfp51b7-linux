@@ -43,7 +43,11 @@ pub unsafe extern "C" fn gxfp_prepare(user: *const c_char, bg_out: *mut u16) -> 
         }
         Ok(())
     })();
-    if ok.is_ok() { 0 } else { -1 }
+    if let Err(e) = ok {
+        eprintln!("gxfp51b7: prepare failed: {e:#}");
+        return -1;
+    }
+    0
 }
 
 /// Acquires one decoded frame matching `mode`: `1` waits for finger contact,
@@ -71,9 +75,18 @@ pub unsafe extern "C" fn gxfp_acquire(
     while Instant::now() < deadline {
         let res = hardware::capture(&private, flag).and_then(|s| codec::decode_image(&s));
         let px = match res {
-            Ok(px) if codec::validate_pixels(&px).is_ok() => px,
+            Ok(px) => match codec::validate_pixels(&px) {
+                Ok(()) => px,
+                Err(e) => {
+                    eprintln!("gxfp51b7: invalid frame: {e:#}");
+                    return -1;
+                }
+            },
             Err(_) if flag.is_some_and(|f| f.load(Ordering::Relaxed)) => return -2,
-            _ => return -1,
+            Err(e) => {
+                eprintln!("gxfp51b7: capture failed: {e:#}");
+                return -1;
+            }
         };
         let Ok((drop, contrast)) = codec::quality(&px, bg) else {
             return -1;

@@ -10,15 +10,18 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 pub const ROOT: &str = "/usr/local/lib/gxfp51b7";
+pub const BIN_LINK: &str = "/usr/local/bin/gxfp51b7";
 pub const ADAPTER: &str = "/usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so";
 pub const STATE: &str = "/var/lib/gxfp51b7";
 pub const SHARE: &str = "/usr/local/share/gxfp51b7-guest";
 pub const DISK: &str = "/var/lib/gxfp51b7-vm";
+pub const RPC_SOCK: &str = "/run/gxfp51b7-vm/rpc.sock";
+pub const SLEEP_HOOK: &str = "/usr/lib/systemd/system-sleep/gxfp51b7";
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -52,6 +55,31 @@ pub fn trusted(path: &Path) -> Result<()> {
             c.display()
         );
     }
+    Ok(())
+}
+
+pub fn trusted_vm_socket(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing socket parent"))?;
+    let grand = parent
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing socket root"))?;
+    trusted(grand)?;
+    let vm_uid = User::from_name("gxfpvm")?.map(|u| u.uid.as_raw());
+    let allowed = |uid: u32| uid == 0 || vm_uid == Some(uid);
+    let pm = fs::symlink_metadata(parent)?;
+    ensure!(
+        pm.is_dir() && !pm.file_type().is_symlink() && allowed(pm.uid()) && pm.mode() & 0o027 == 0,
+        "Unsafe VM socket directory: {}",
+        parent.display()
+    );
+    let sm = fs::symlink_metadata(path)?;
+    ensure!(
+        sm.file_type().is_socket() && allowed(sm.uid()) && sm.mode() & 0o077 == 0,
+        "Unsafe VM RPC socket: {}",
+        path.display()
+    );
     Ok(())
 }
 

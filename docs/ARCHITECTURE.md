@@ -6,7 +6,7 @@
 flowchart LR
   S[GXFP51B7 / EC] <-->|ACPI mailbox, TLS records| H[Rust capture bridge]
   B[BIOS sealed container] --> H
-  H <-->|loopback SSH, binary RPC| G[Same-machine KVM guest]
+  H <-->|virtio-serial RPC (or SSH fallback)| G[Same-machine KVM MicroVM]
   G --> E[Original signed Intel / Goodix enclaves]
   H -->|CRC-validated source| D[80 × 64 decoder]
   D --> M[ChicagoHS matcher]
@@ -62,26 +62,23 @@ gallery remains fixed during verification.
 
 ## Libraries and boundaries
 
-`gxfp-core` supplies decoding, quality and background compatibility I/O.
-`gxfp-backends` exclusively wraps ChicagoHS native state. `gxfp51b7` supplies
-transport, account checks, calibration, installation and commissioning.
+The single Rust crate `gxfp` (`src/`) builds both the static library `libgxfp.a`
+linked directly into `libfprint-gxfp51b7.so` and the administration binary `gxfp51b7`.
+Upstream ChicagoHS lives in the pinned submodule `third_party/libfprint-goodix-spi`
+and is linked directly with `--gc-sections`.
 
 | Library | Responsibility |
 | --- | --- |
-| ndarray | Image arrays and quality computation |
-| ndarray-npy | Background-only migration reader |
-| clap, serde, serde_json | Commands, configuration and private print encoding |
-| nix, memmap2, wait-timeout | Privileges, volatile mapping and subprocess deadlines |
+| clap, serde, serde_json | CLI commands, configuration and v1 print encoding |
+| nix, memmap2, wait-timeout | Privileges, volatile mailbox mapping and deadlines |
 | tempfile, sha2 | Atomic private writes and commissioning digests |
-| GLib/GIO, libfprint TOD | Native algorithm glue and fingerprint device API |
+| GLib/GIO, libfprint TOD | In-process ChicagoHS glue and fingerprint device API |
 | fprintd, Linux-PAM | Standard print storage, authorization and login integration |
 
-The small C TOD adapter bridges the libfprint device API to a root Rust worker.
-Only bounded progress events and private print bytes travel through inherited
-pipes. Malformed events, embedded NULs, invalid stage order, oversized prints and
-truncated streams terminate the operation. Cancellation terminates the worker
-process group. Adapter limits are 30 seconds for verification and 660 seconds for
-enrollment, including cleanup allowance.
+The C TOD adapter (`fprint/gxfp51b7.c`) links ChicagoHS and `libgxfp.a` directly
+in-process via four C-ABI calls (`src/ffi.rs`), using an `atomic_bool` cancellation
+flag and reporting sanitized failure reasons to stderr/journal. Adapter limits are
+30 seconds for verification and 660 seconds for enrollment.
 
 The real EC sensor is discovered through the fixed environment value
 `FP_GXFP51B7_DEVICE=/dev/goodix_bios_sealed`. This uses libfprint's virtual discovery

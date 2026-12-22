@@ -273,7 +273,9 @@ static void task_run(GTask *task, gpointer object, gpointer data,
         if (error)
           goto fail;
         report(self, EV_RETRY, 0);
-        if (!acquire(self, bg, 0, 20, NULL, &error))
+        guint rem = (guint)MAX(1, (deadline - g_get_monotonic_time()) /
+                                      G_TIME_SPAN_SECOND);
+        if (!acquire(self, bg, 0, rem, NULL, &error))
           goto fail;
         continue;
       }

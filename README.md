@@ -17,7 +17,7 @@ authenticates SDDM. Enrollment collects 12 accepted positions of the same finger
 | Sensor / firmware | ChicagoHS `0x2504` / `GF_9ELIBE_EC_19024` |
 | Host | EndeavourOS x86_64, kernel `7.2.9-arch1-1` |
 | Login manager | SDDM 0.21, Arch `system-login` PAM layout |
-| Isolated runtime | QEMU/KVM 11.1.2, Ubuntu 20.04, kernel `5.4.0-216-generic` |
+| Isolated runtime | QEMU/KVM MicroVM (192 MiB RAM, kernel `5.4.0-216-generic`, `virtio-serial`) or legacy Ubuntu 20.04 guest |
 
 Installation validates the machine identity and reserved ACPI resources.
 
@@ -59,8 +59,11 @@ qualification and SDDM enablement. The [fprintd guide](docs/FPRINTD.md) describe
 the adapter and standard client interfaces.
 
 ```sh
+sudo gxfp51b7 doctor
 fprintd-enroll -f right-index-finger YOUR_ACCOUNT
 fprintd-verify -f right-index-finger YOUR_ACCOUNT
+sudo gxfp51b7 pam enable sudo      # optional: sudo / kde / polkit-1 / sddm
+sudo gxfp51b7 upgrade              # atomic in-place upgrade from a fresh build
 ```
 
 After enabling SDDM, select the enrolled account, submit an empty password and

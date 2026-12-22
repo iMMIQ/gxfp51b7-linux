@@ -6,7 +6,7 @@ This is an administrator/researcher workflow for the validated MACHC-WAX9 config
 
 The tested host uses Arch/EndeavourOS with systemd, SDDM and the `system-login` PAM layout. Install Rust 1.99.0, a C toolchain, PAM and libfprint TOD development headers, GLib/GIO, pkg-config, official fprintd, kernel headers matching the running kernel, DKMS, `acpi_call`, QEMU with SGX/KVM support and OpenSSH. The isolated VM needs `/dev/kvm`, `/dev/sgx_vepc`, 48 MiB free EPC, approximately 1.5 GiB RAM and the `kvm`/`sgx` groups. BIOS SGX must be enabled.
 
-The host runtime is the compiled Rust executable and libfprint TOD adapter. Standard fprintd and pam_fprintd provide authentication. Python, NumPy, pefile and cryptography support offline checks and asset preparation; Ruff and clang-format supply formatting/lint checks. Install `requirements-tools.txt` and `cargo-machete` in the development environment.
+The host runtime is the compiled Rust executable and libfprint TOD adapter. Standard fprintd and pam_fprintd provide authentication. Python and `pefile` support vendor asset preparation; Ruff and clang-format supply formatting/lint checks. Install `requirements-tools.txt` in the development environment.
 
 Run the offline checks first:
 
@@ -55,7 +55,7 @@ sudo bash bootstrap.sh
 
 `bootstrap.sh` disables cloud-init, removes root authorized keys, restricts SSH to public-key authentication for `ubuntu`, and installs the guest-only module/read-only 9p mount service. Review it before running. The guest requires the normal Ubuntu administrator sudo configuration for `ubuntu`; the capture bridge runs `sudo timeout 12 /home/ubuntu/legacy_load ...` noninteractively. Configure that sudo access for `ubuntu` inside the dedicated guest.
 
-Boot the guest on the same physical machine using the arguments in `crates/driver/src/runtime.rs`: KVM, `host,+sgx,+sgx-tokenkey,-sgxlc`, 48 MiB EPC and loopback TCP port 2228. For initial provisioning, use a private read-only 9p share arranged as:
+Boot the guest on the same physical machine using the arguments in `src/admin.rs` (`vm_exec`): KVM, `host,+sgx,+sgx-tokenkey,-sgxlc`, 48 MiB EPC and loopback TCP port 2228 (or build the minimal 192 MiB read-only MicroVM with `sudo guest/build-microvm.sh --from-running-vm` for ~1s boot and `virtio-serial` RPC without SSH). For initial provisioning, use a private read-only 9p share arranged as:
 
 ```text
 guest-share/
@@ -131,14 +131,18 @@ specified different-finger control stop qualification. The isolated test
 service uses the standard module and normal account checks; SDDM supplies
 its own faillock integration after enablement.
 
-## 6. Enable and test SDDM
+## 6. Enable SDDM and additional PAM targets
 
 ```sh
-sudo /usr/local/lib/gxfp51b7/gxfp51b7 enable
-sudo /usr/local/lib/gxfp51b7/pam_sddm_probe YOUR_ACCOUNT
+sudo gxfp51b7 doctor
+sudo gxfp51b7 enable
+sudo gxfp51b7 pam enable sudo
+sudo gxfp51b7 pam enable kde
+sudo gxfp51b7 pam enable polkit-1
+sudo gxfp51b7 pam status
 ```
 
-Enablement requires the previous live checks to pass for the current code and template, and accepts only the tested `auth include system-login` layout. It backs up the original SDDM file and preserves account, password and session configuration. The probe covers authentication and account checks. Test desktop session startup through a normal SDDM login.
+Enablement for SDDM requires the previous live checks to pass for the current code and template, and accepts only the tested `auth include system-login` layout. It backs up the original SDDM file and preserves account, password and session configuration. Use `sudo gxfp51b7 upgrade` for future atomic in-place upgrades. Test desktop session startup through a normal SDDM login.
 
 On your next normal login, choose the enrolled account, submit an empty password and touch the enrolled index finger. The tested eos-breeze theme allows this. Password entry remains available after a mismatch/timeout. The configured authentication service is SDDM.
 

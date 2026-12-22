@@ -1,0 +1,11 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# systemd-sleep hook: verify SGX runtime survived suspend/hibernate, restart if lost.
+set -eu
+
+[ "${1:-}" = "post" ] || exit 0
+systemctl is-enabled --quiet gxfp51b7-vm.service 2>/dev/null || exit 0
+
+if ! /usr/local/lib/gxfp51b7/gxfp51b7 runtime-ready --quick >/dev/null 2>&1; then
+    systemctl restart --no-block gxfp51b7-vm.service || true
+fi

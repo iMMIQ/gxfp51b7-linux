@@ -22,6 +22,17 @@ enum Cmd {
     Check,
     Enable,
     Disable,
+    Doctor,
+    Pam {
+        action: admin::PamAction,
+        target: Option<admin::PamTarget>,
+    },
+    Upgrade {
+        #[arg(long, default_value = ".")]
+        source: PathBuf,
+        #[arg(long)]
+        restart_vm: bool,
+    },
     Install {
         #[arg(long)]
         bundle: PathBuf,
@@ -30,7 +41,11 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         source: PathBuf,
     },
-    RuntimeReady,
+    VmExec,
+    RuntimeReady {
+        #[arg(long)]
+        quick: bool,
+    },
     CaptureCheck,
 }
 
@@ -41,20 +56,33 @@ fn main() {
         Cmd::Check => admin::check(),
         Cmd::Enable => admin::enable(),
         Cmd::Disable => admin::disable(),
+        Cmd::Doctor => admin::doctor(),
+        Cmd::Pam { action, target } => admin::pam(action, target),
+        Cmd::Upgrade { source, restart_vm } => admin::upgrade(&source, restart_vm),
         Cmd::Install {
             bundle,
             user,
             source,
         } => admin::install(&bundle, &user, &source),
-        Cmd::RuntimeReady => admin::runtime_ready(),
+        Cmd::VmExec => admin::vm_exec(),
+        Cmd::RuntimeReady { quick } => admin::runtime_ready(quick),
         Cmd::CaptureCheck => (|| {
             let t = Instant::now();
             let src = hardware::capture(&security::private_dir(), None)?;
             let px = codec::decode_image(&src)?;
-            println!(
-                "{}",
-                serde_json::json!({"source_bytes": src.len(), "pixels": px.len(), "elapsed_seconds": t.elapsed().as_secs_f64(), "integrity": "verified"})
-            );
+            let mut out = serde_json::json!({
+                "source_bytes": src.len(),
+                "pixels": px.len(),
+                "elapsed_seconds": t.elapsed().as_secs_f64(),
+                "integrity": "verified",
+            });
+            if let Ok(bg) = security::background()
+                && let Ok((drop, contrast)) = codec::quality(&px, &bg)
+            {
+                out["drop"] = serde_json::json!(drop);
+                out["contrast"] = serde_json::json!(contrast);
+            }
+            println!("{out}");
             Ok(())
         })(),
     };

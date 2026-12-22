@@ -20,13 +20,8 @@ The TOD driver is installed into the library's `tod-1` directory. The following
 paths correspond to Arch's libfprint-tod package:
 
 ```sh
-sudo install -m 0755 build/gxfp51b7 /usr/local/lib/gxfp51b7/gxfp51b7.new
-sudo mv /usr/local/lib/gxfp51b7/gxfp51b7.new /usr/local/lib/gxfp51b7/gxfp51b7
-sudo install -Dm0644 build/libfprint-gxfp51b7.so /usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so.new
-sudo mv /usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so.new /usr/lib/libfprint-2/tod-1/libfprint-gxfp51b7.so
-sudo install -Dm0644 data/fprintd-gxfp51b7.conf /etc/systemd/system/fprintd.service.d/gxfp51b7.conf
-sudo systemctl daemon-reload
-sudo systemctl restart fprintd.service
+make
+sudo build/gxfp51b7 upgrade
 ```
 
 The drop-in enables the real EC device through a fixed discovery value and
@@ -55,17 +50,9 @@ the stage counter. fprintd stores the completed private print under
 its own bounded timeout. Cancellation closes the worker and its subprocess group.
 
 Check a fresh enrolled-finger press, a different finger, an empty sensor and
-cancellation before changing the login configuration. The public libfprint probe
-supports a separate private print file for API qualification:
-
-```sh
-sudo env FP_GXFP51B7_DEVICE=/dev/goodix_bios_sealed build/fprint_probe list
-sudo env FP_GXFP51B7_DEVICE=/dev/goodix_bios_sealed build/fprint_probe enroll YOUR_ACCOUNT /absolute/private/print
-sudo env FP_GXFP51B7_DEVICE=/dev/goodix_bios_sealed build/fprint_probe verify YOUR_ACCOUNT /absolute/private/print
-```
-
-The probe uses libfprint directly. Run each hardware operation separately so
-fprintd and the direct probe have exclusive access during their respective tests.
+cancellation before changing the login configuration. Run `sudo gxfp51b7 doctor`
+to verify hardware, MicroVM, adapter, and PAM readiness, or `sudo gxfp51b7 capture-check`
+to verify a single capture and its background `drop`/`contrast` quality metrics.
 
 ## SDDM
 

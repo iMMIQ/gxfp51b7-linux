@@ -52,7 +52,7 @@ audit:
 check: test fmt-check lint
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps --locked
 	$(PYTHON) -m compileall -q tools
-	bash -n guest/bootstrap.sh
+	bash -n guest/bootstrap.sh guest/build-microvm.sh data/gxfp51b7-sleep
 
 kernel:
 	$(MAKE) -C /lib/modules/$$(uname -r)/build M=$$(pwd)/kernel modules

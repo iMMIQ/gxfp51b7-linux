@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Userspace SGXS loading through Intel's unmodified legacy driver (guest only).
+// Supports one-shot stdin/stdout RPC and persistent virtio-serial daemon mode
+// with hardware-validated Launch Token caching.
 #define _GNU_SOURCE
 #include "sgx_user.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +15,18 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
+
+#define TOKEN_CACHE_PATH "/run/gxfp51b7-wbdi.token"
+#define RPC_MAGIC 0x43505247U
+#define CMD_PING 0x474E4950U
+#define CMD_PONG 0x474E4F50U
+#define CMD_CAPR 0x52504143U
+
+static int rpc_in_fd = STDIN_FILENO;
+static int rpc_out_fd = STDOUT_FILENO;
+static int daemon_mode = 0;
 
 static uint64_t u64(const void *p) {
   uint64_t v;
@@ -32,6 +47,41 @@ static void *aligned(size_t n) {
   memset(p, 0, n);
   return p;
 }
+
+static int read_exact(int fd, void *buf, size_t n) {
+  uint8_t *p = buf;
+  size_t got = 0;
+  while (got < n) {
+    ssize_t k = read(fd, p + got, n - got);
+    if (k < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (k == 0)
+      return -1;
+    got += (size_t)k;
+  }
+  return 0;
+}
+
+static int write_exact(int fd, const void *buf, size_t n) {
+  const uint8_t *p = buf;
+  size_t sent = 0;
+  while (sent < n) {
+    ssize_t k = write(fd, p + sent, n - sent);
+    if (k < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (k == 0)
+      return -1;
+    sent += (size_t)k;
+  }
+  return 0;
+}
+
 static int read_file(const char *path, void *buf, size_t min, size_t max,
                      size_t *out) {
   FILE *f = fopen(path, "rb");
@@ -46,6 +96,19 @@ static int read_file(const char *path, void *buf, size_t min, size_t max,
   if (ok && out)
     *out = (size_t)len;
   return ok ? 0 : -1;
+}
+
+static void save_token_file(const uint8_t token[304]) {
+  int fd = open(TOKEN_CACHE_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0)
+    return;
+  if (write_exact(fd, token, 304) == 0) {
+    close(fd);
+    rename(TOKEN_CACHE_PATH ".tmp", TOKEN_CACHE_PATH);
+  } else {
+    close(fd);
+    unlink(TOKEN_CACHE_PATH ".tmp");
+  }
 }
 
 struct enclave {
@@ -74,21 +137,28 @@ static int load(const char *image, const char *signature,
                 const uint8_t token[304], struct enclave *e) {
   uint8_t rec[64], *src = aligned(4096), *si = aligned(4096),
                    *secs = aligned(4096);
+  int rc = -1;
   FILE *f = fopen(image, "rb");
   e->sig = aligned(4096);
-  if (!f || read_file(signature, e->sig, 1808, 1808, NULL))
-    return fail("open/read sig", -1);
+  if (!f || read_file(signature, e->sig, 1808, 1808, NULL)) {
+    fail("open/read sig", -1);
+    goto out;
+  }
   if (fread(rec, 1, 64, f) != 64 || memcmp(rec, "ECREATE", 8))
-    return -1;
+    goto out;
   e->size = u64(rec + 12);
   if (e->size < 8192 || e->size > 0x8000000 || (e->size & (e->size - 1)))
-    return -1;
-  if ((e->fd = open("/dev/isgx", O_RDWR)) < 0)
-    return fail("open isgx", -1);
+    goto out;
+  if ((e->fd = open("/dev/isgx", O_RDWR)) < 0) {
+    fail("open isgx", -1);
+    goto out;
+  }
   e->base = mmap(NULL, e->size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED,
                  e->fd, 0);
-  if (e->base == MAP_FAILED)
-    return fail("mmap", -1);
+  if (e->base == MAP_FAILED) {
+    fail("mmap", -1);
+    goto out;
+  }
   set64(secs, e->size);
   set64(secs + 8, (uint64_t)e->base);
   set32(secs + 16, u32(rec + 8));
@@ -96,15 +166,19 @@ static int load(const char *image, const char *signature,
   memcpy(secs + 48, e->sig + 928, 16);
   struct sgx_enclave_create create = {(uint64_t)secs};
   int ret = ioctl(e->fd, SGX_IOC_ENCLAVE_CREATE, &create);
-  if (ret)
-    return fail("ECREATE", ret);
+  if (ret) {
+    fail("ECREATE", ret);
+    goto out;
+  }
   while (fread(rec, 1, 64, f) == 64) {
-    if (memcmp(rec, "EADD\0\0\0", 8))
-      return fail("bad SGXS record", -1);
+    if (memcmp(rec, "EADD\0\0\0", 8)) {
+      fail("bad SGXS record", -1);
+      goto out;
+    }
     uint64_t off = u64(rec + 8), flags = u64(rec + 16);
     unsigned short chunks = 0;
     if (off >= e->size || (off & 4095))
-      return -1;
+      goto out;
     memset(src, 0, 4096);
     memset(si, 0, 64);
     set64(si, flags);
@@ -117,37 +191,47 @@ static int load(const char *image, const char *signature,
       uint64_t ext = u64(rec + 8);
       if (ext < off || ext >= off + 4096 || (ext & 255) ||
           fread(src + ext - off, 1, 256, f) != 256)
-        return -1;
+        goto out;
       chunks |= 1U << ((ext - off) / 256);
     }
     struct sgx_enclave_add_page add = {(uint64_t)e->base + off, (uint64_t)src,
                                        (uint64_t)si, chunks};
-    if ((ret = ioctl(e->fd, SGX_IOC_ENCLAVE_ADD_PAGE, &add)))
-      return fail("EADD", ret);
+    if ((ret = ioctl(e->fd, SGX_IOC_ENCLAVE_ADD_PAGE, &add))) {
+      fail("EADD", ret);
+      goto out;
+    }
     if (flags == 0x100 && !e->tcs)
       e->tcs = (uint64_t)e->base + off;
   }
-  fclose(f);
   struct sgx_enclave_init init = {(uint64_t)e->base, (uint64_t)e->sig,
                                   (uint64_t)token};
-  if ((ret = ioctl(e->fd, SGX_IOC_ENCLAVE_INIT, &init)))
-    return fail("EINIT", ret);
+  if ((ret = ioctl(e->fd, SGX_IOC_ENCLAVE_INIT, &init))) {
+    fail("EINIT", ret);
+    goto out;
+  }
+  rc = 0;
+out:
+  if (f)
+    fclose(f);
   free(src);
   free(si);
   free(secs);
-  return 0;
+  if (rc)
+    unload(e);
+  return rc;
 }
 
 extern uint64_t enter_enclave(uint64_t tcs, int64_t call, void *ms);
 static uint8_t sealed_input[4096];
 static uint16_t sealed_len;
 
-static void rpc_send(uint32_t op, uint32_t arg, const void *body, size_t n) {
-  uint32_t h[3] = {0x43505247, op, arg};
-  fwrite(h, 1, 12, stdout);
-  if (body && n)
-    fwrite(body, 1, n, stdout);
-  fflush(stdout);
+static int rpc_send(uint32_t op, uint32_t arg, const void *body, size_t n) {
+  uint32_t h[3] = {RPC_MAGIC, op, arg};
+  if (write_exact(rpc_out_fd, h, 12))
+    return -1;
+  if (body && n && write_exact(rpc_out_fd, body, n))
+    return -1;
+  return 0;
 }
 
 uint64_t handle_ocall(uint64_t index, void *ms) {
@@ -161,17 +245,14 @@ uint64_t handle_ocall(uint64_t index, void *ms) {
       set32(ms, -1);
       return 0;
     }
-    uint32_t h[3] = {0x43505247, (uint32_t)index, (uint32_t)count};
-    if (fwrite(h, 1, 12, stdout) != 12 ||
-        (index == 1 && fwrite(buf, 1, count, stdout) != count))
+    if (rpc_send((uint32_t)index, (uint32_t)count, index == 1 ? buf : NULL,
+                 index == 1 ? (size_t)count : 0))
       return 1;
-    fflush(stdout);
     int64_t res;
-    if (fread(&res, 1, 8, stdin) != 8)
+    if (read_exact(rpc_in_fd, &res, 8))
       return 1;
     if (index == 0 && res > 0 &&
-        ((uint64_t)res > count ||
-         fread(buf, 1, (size_t)res, stdin) != (size_t)res))
+        ((uint64_t)res > count || read_exact(rpc_in_fd, buf, (size_t)res)))
       return 1;
     set32(ms, (uint32_t)res);
     return 0;
@@ -204,14 +285,17 @@ uint64_t handle_ocall(uint64_t index, void *ms) {
     set32(ms, -1);
     return 0;
   case 9:
-    rpc_send(4, u32(ms), NULL, 0);
-    return 0;
+    return rpc_send(4, u32(ms), NULL, 0) ? 1 : 0;
   case 11:
     return ms ? 1 : 0;
   case 14: {
     const char *msg = (void *)u64(p + 32);
-    if (msg)
-      fprintf(stderr, "Goodix log: %.240s\n", msg);
+    if (msg) {
+      size_t len = strnlen(msg, 240);
+      fprintf(stderr, "Goodix log: %.*s\n", (int)len, msg);
+      if (daemon_mode && len > 0)
+        (void)rpc_send(6, (uint32_t)len, msg, len);
+    }
     return 0;
   }
   default:
@@ -227,46 +311,73 @@ static int initialize(struct enclave *e) {
   return enter_enclave(e->tcs, -1, features) ? -1 : 0;
 }
 
-int main(int argc, char **argv) {
-  struct rlimit core = {0, 0};
-  setrlimit(RLIMIT_CORE, &core);
-  sealed_len = (uint16_t)fread(sealed_input, 1, 885, stdin);
-  mlock(sealed_input, sizeof(sealed_input));
-  setvbuf(stdout, NULL, _IONBF, 0);
-  setvbuf(stderr, NULL, _IONBF, 0);
-  if (argc != 6)
-    return 2;
-
-  uint8_t token[304] = {0}, cert[65536], sig[1808];
+static int generate_token(const char *le_sgxs, const char *le_sig,
+                          const char *cert_path, const char *wbdi_sig,
+                          uint8_t token[304]) {
+  static const uint8_t signer[32] = {
+      0x2f, 0xe0, 0x2f, 0x62, 0xd2, 0xe4, 0x4e, 0x51, 0x47, 0x44, 0x30,
+      0x63, 0x28, 0x39, 0xbd, 0xb7, 0xc9, 0x05, 0xbc, 0xba, 0xe1, 0x48,
+      0x3b, 0x91, 0x12, 0x59, 0xd4, 0xf2, 0x67, 0x9d, 0x22, 0xc2};
+  uint8_t zero[304] = {0}, cert[65536], sig[1808];
   size_t cert_len = 0;
   struct enclave e = {0};
-  if (load(argv[1], argv[2], token, &e) || initialize(&e) ||
-      read_file(argv[3], cert, 248, sizeof(cert), &cert_len) ||
-      read_file(argv[4], sig, 1808, 1808, NULL))
-    return 1;
-
+  if (load(le_sgxs, le_sig, zero, &e) || initialize(&e) ||
+      read_file(cert_path, cert, 248, sizeof(cert), &cert_len) ||
+      read_file(wbdi_sig, sig, 1808, 1808, NULL)) {
+    unload(&e);
+    return -1;
+  }
   struct {
     uint64_t retval;
     void *cert;
     uint32_t len, pad;
   } reg = {0, cert, (uint32_t)cert_len, 0};
-  if (enter_enclave(e.tcs, 1, &reg) || reg.retval)
-    return 1;
-
-  static const uint8_t signer[32] = {
-      0x2f, 0xe0, 0x2f, 0x62, 0xd2, 0xe4, 0x4e, 0x51, 0x47, 0x44, 0x30,
-      0x63, 0x28, 0x39, 0xbd, 0xb7, 0xc9, 0x05, 0xbc, 0xba, 0xe1, 0x48,
-      0x3b, 0x91, 0x12, 0x59, 0xd4, 0xf2, 0x67, 0x9d, 0x22, 0xc2};
+  if (enter_enclave(e.tcs, 1, &reg) || reg.retval) {
+    unload(&e);
+    return -1;
+  }
+  memset(token, 0, 304);
   struct {
     uint64_t retval;
     void *measurement, *signer, *attributes, *token;
   } req = {0, sig + 960, (void *)signer, sig + 928, token};
-  if (enter_enclave(e.tcs, 0, &req) || req.retval || u32(token) != 1)
-    return 1;
+  int rc =
+      (enter_enclave(e.tcs, 0, &req) || req.retval || u32(token) != 1) ? -1 : 0;
   unload(&e);
+  return rc;
+}
 
-  if (load(argv[5], argv[4], token, &e) || initialize(&e))
+static int load_wbdi_cached(const char *le_sgxs, const char *le_sig,
+                            const char *cert_path, const char *wbdi_sig,
+                            const char *wbdi_sgxs, uint8_t token[304],
+                            int *has_token, int persist_file,
+                            struct enclave *e) {
+  if (!*has_token && persist_file &&
+      read_file(TOKEN_CACHE_PATH, token, 304, 304, NULL) == 0 &&
+      u32(token) == 1)
+    *has_token = 1;
+  if (*has_token) {
+    if (load(wbdi_sgxs, wbdi_sig, token, e) == 0)
+      return 0;
+    *has_token = 0;
+  }
+  if (generate_token(le_sgxs, le_sig, cert_path, wbdi_sig, token) != 0)
+    return -1;
+  *has_token = 1;
+  if (persist_file)
+    save_token_file(token);
+  return load(wbdi_sgxs, wbdi_sig, token, e);
+}
+
+static int run_capture(const char *const paths[5], uint8_t token[304],
+                       int *has_token, int persist_file) {
+  struct enclave e = {0};
+  if (load_wbdi_cached(paths[0], paths[1], paths[2], paths[3], paths[4], token,
+                       has_token, persist_file, &e) ||
+      initialize(&e)) {
+    unload(&e);
     return 1;
+  }
   uint16_t image_len = 10240, nav_len = 3200;
   uint32_t sensor = 12;
   struct {
@@ -278,13 +389,19 @@ int main(int argc, char **argv) {
     uint32_t retval, loglevel;
   } tls = {0, 7};
   if (enter_enclave(e.tcs, 2, &buffers) || buffers.retval ||
-      enter_enclave(e.tcs, 0x27, &tls) || tls.retval)
+      enter_enclave(e.tcs, 0x27, &tls) || tls.retval) {
+    unload(&e);
     return 1;
-
-  rpc_send(2, 0, NULL, 0);
+  }
+  if (rpc_send(2, 0, NULL, 0)) {
+    unload(&e);
+    return 1;
+  }
   int64_t ack;
-  if (fread(&ack, 1, 8, stdin) != 8 || ack)
+  if (read_exact(rpc_in_fd, &ack, 8) || ack) {
+    unload(&e);
     return 1;
+  }
   uint32_t handshake = 0;
   uint64_t status = enter_enclave(e.tcs, 0x29, &handshake);
   if (!status && (int32_t)handshake >= 0) {
@@ -294,9 +411,120 @@ int main(int argc, char **argv) {
       uint16_t length;
     } get = {image, sizeof(image)};
     if (!enter_enclave(e.tcs, 0x15, &get))
-      rpc_send(5, sizeof(image), image, sizeof(image));
+      (void)rpc_send(5, sizeof(image), image, sizeof(image));
   }
-  rpc_send(3, handshake, NULL, 0);
+  (void)rpc_send(3, handshake, NULL, 0);
   unload(&e);
   return status ? 1 : 0;
+}
+
+static int run_daemon(const char *dev_path, const char *const paths[5]) {
+  daemon_mode = 1;
+  uint8_t token[304] = {0};
+  int has_token = 0;
+  if (generate_token(paths[0], paths[1], paths[2], paths[3], token) == 0)
+    has_token = 1;
+  else
+    fprintf(stderr, "Launch token pre-warm deferred\n");
+
+  sigset_t io_set;
+  sigemptyset(&io_set);
+  sigaddset(&io_set, SIGIO);
+  sigprocmask(SIG_BLOCK, &io_set, NULL);
+  signal(SIGPIPE, SIG_IGN);
+
+  int fd = open(dev_path, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return fail("open virtio-serial", -1);
+  fcntl(fd, F_SETOWN, getpid());
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0)
+    fcntl(fd, F_SETFL, flags | FASYNC);
+  rpc_in_fd = fd;
+  rpc_out_fd = fd;
+
+  for (;;) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, 1000);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (pr == 0)
+      continue;
+    if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
+      struct timespec zero = {0, 0};
+      while (sigtimedwait(&io_set, NULL, &zero) > 0) {
+      }
+      struct timespec ts = {0, 250000000};
+      if (sigtimedwait(&io_set, NULL, &ts) > 0) {
+        struct pollfd chk = {.fd = fd, .events = POLLIN};
+        if (poll(&chk, 1, 0) > 0 && (chk.revents & POLLHUP) &&
+            !(chk.revents & POLLIN)) {
+          struct timespec nap = {0, 50000000};
+          nanosleep(&nap, NULL);
+        }
+      }
+      continue;
+    }
+    if (!(pfd.revents & POLLIN)) {
+      struct timespec nap = {0, 50000000};
+      nanosleep(&nap, NULL);
+      continue;
+    }
+
+    uint32_t cmd = 0;
+    if (read_exact(fd, &cmd, 4) != 0) {
+      struct timespec nap = {0, 50000000};
+      nanosleep(&nap, NULL);
+      continue;
+    }
+    if (cmd == CMD_PING) {
+      uint32_t st = 0;
+      if (access("/dev/isgx", R_OK | W_OK) == 0)
+        st |= 1U;
+      if (access(paths[4], R_OK) == 0)
+        st |= 2U;
+      if (has_token)
+        st |= 4U;
+      uint32_t rep[2] = {CMD_PONG, st};
+      (void)write_exact(fd, rep, sizeof(rep));
+    } else if (cmd == CMD_CAPR) {
+      uint32_t len = 0;
+      if (read_exact(fd, &len, 4) != 0 || len != 885)
+        continue;
+      if (read_exact(fd, sealed_input, 885) != 0)
+        continue;
+      sealed_len = 885;
+      (void)run_capture(paths, token, &has_token, 0);
+      memset(sealed_input, 0, sizeof(sealed_input));
+      sealed_len = 0;
+    }
+  }
+  close(fd);
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  struct rlimit core = {0, 0};
+  setrlimit(RLIMIT_CORE, &core);
+  mlock(sealed_input, sizeof(sealed_input));
+  setvbuf(stderr, NULL, _IONBF, 0);
+
+  if (argc == 8 && strcmp(argv[1], "--daemon") == 0) {
+    const char *paths[5] = {argv[3], argv[4], argv[5], argv[6], argv[7]};
+    return run_daemon(argv[2], paths);
+  }
+  if (argc != 6)
+    return 2;
+  if (read_exact(STDIN_FILENO, sealed_input, 885) != 0)
+    return 1;
+  sealed_len = 885;
+  uint8_t token[304] = {0};
+  int has_token = 0;
+  const char *paths[5] = {argv[1], argv[2], argv[3], argv[4], argv[5]};
+  int rc = run_capture(paths, token, &has_token, 1);
+  memset(sealed_input, 0, sizeof(sealed_input));
+  return rc;
 }
