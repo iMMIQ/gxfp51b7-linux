@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — 2026-12-22
+
+- De-vendorized upstream ChicagoHS into a pinned Git submodule (`third_party/libfprint-goodix-spi @ 010a665f`) with linker `--gc-sections` dead-code elimination.
+- Linked ChicagoHS and Rust `libgxfp.a` directly inside `libfprint-gxfp51b7.so`, removing the subprocess pipe worker protocol and multi-layer FFI bridge while preserving v0.3 private print compatibility.
+- Consolidated the three-crate workspace into a single Rust crate and removed `ndarray`, `ndarray-npy`, `cc`, `pkg-config`, `numpy`, and `cryptography` dependencies.
+- Slimmed `guest/legacy_load.c`, merged `tools/sgx_pe.py` into `tools/prepare_assets.py`, inlined QEMU `ExecStart` in `gxfp51b7-vm.service`, and removed redundant probes and Python reference duplicates.
+
 ## 0.3.0 — 2026-10-08
 
 - Consolidated authentication on ChicagoHS, libfprint TOD and standard fprintd/PAM.

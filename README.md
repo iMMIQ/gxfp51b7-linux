@@ -70,15 +70,13 @@ a mismatch or timeout. The tested eos-breeze theme supports this flow.
 ## Repository
 
 ```text
-crates/core/     decoder, quality checks and background compatibility reader
-crates/backends/ Rust ChicagoHS wrapper and pinned upstream algorithm
-crates/driver/   transport, calibration, commissioning, installer and VM commands
-fprint/         libfprint TOD adapter, API probe and worker transport tests
+src/            single Rust crate (codec, hardware mailbox/SGX capture, security, CLI, C-ABI)
+fprint/         libfprint TOD adapter directly linking ChicagoHS and Rust libgxfp
+third_party/    pinned upstream ChicagoHS submodule (libfprint-goodix-spi @ 010a665f)
 pam/            standard PAM authentication/account probe
 kernel/         BIOS sealed-container reader and DKMS configuration
 guest/          signed-enclave ABI loader and guest bootstrap
-tools/          vendor asset verification, native tests and release checks
-tests/          independent synthetic decoder/protocol/quality references
+tools/          vendor asset verification and SGXS extractor
 data/           service configuration
 docs/           installation, architecture, security and validation records
 ```
@@ -89,7 +87,6 @@ in private local storage. Public issues contain sanitized metadata.
 ## License and credits
 
 Original user-space code uses **LGPL v3 or later**. The kernel helper offers
-**GPL-2.0-only OR LGPL-3.0-or-later**. Vendored ChicagoHS source retains its
-LGPL-2.1-or-later grant. See [license scope](LICENSE.md),
-[third-party notices](THIRD_PARTY_NOTICES.md) and the
-[pinned algorithm provenance](crates/backends/native/UPSTREAM.md).
+**GPL-2.0-only OR LGPL-3.0-or-later**. The pinned ChicagoHS submodule retains its
+LGPL-2.1-or-later grant. See [license scope](LICENSE.md) and
+[third-party notices](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,3 @@
+[submodule "third_party/libfprint-goodix-spi"]
+	path = third_party/libfprint-goodix-spi
+	url = https://github.com/berkekbgz/libfprint-goodix-spi.git
